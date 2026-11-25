@@ -26,7 +26,7 @@ multimodal_dev/
 │       ├── specs.py         # Vision layer spec builders
 │       ├── mrope.py         # 3D MRoPE position ID computation
 │       └── vision_encoder.py# ViT encoder (patch embed, merger, RoPE)
-├── recipes/                 # Recorded multi-node recipes (Kimi-K3 VL 9L proxy)
+├── recipes/                 # Multi-node recipes (Kimi-K3 VL 9L proxy)
 └── scripts/                 # Launch scripts (torchrun, Slurm)
 ```
 
@@ -188,7 +188,7 @@ Model-specific facts worth knowing:
 * On H100 the Blackwell-only Kimi-K3 features (MoK, MXFP8, FA4, MLA latent CP)
   must stay off. MDP runs with decoder TP and CP (e.g. TP2+SP CP2 EP4 on 8
   H100s); `--mdp-overlap-window-capture` still needs `TP=CP=1`.
-* Decoder CP uses Kimi-K3's release layout, `--cp-partition-mode contiguous`
+* Decoder CP uses Kimi-K3's contiguous layout, `--cp-partition-mode contiguous`
   (KDA chunkwise CP; MLA converts internally). Contiguous CP needs fixed-shape
   THD batches: add `--thd-static-packing --pad-packed-seq-alignment max
   --max-seqlen-per-dp-cp-rank <rows> --thd-max-packed-sequences <n>`. The model
@@ -221,15 +221,11 @@ is the multimodal counterpart of the Kimi-K3 9L proxy 64K recipe
 | Model | 9 decoder blocks (7 KDA + 2 MLA; 1 dense + 8 LatentMoE, 896 experts top-16) + 1 MTP depth, full Kimi-K3 widths; 3-layer MoonViT (9/93 of 27, rounded up) |
 | Input | one 65536-token sample per microbatch, GBS 256 (16.8M tokens per step); per-sample vision share 10-20 %, items of 256-4096 slots, a quarter of them video; no text-only samples (`mdp_mock`) |
 | Parallelism | TP4+SP / PP1 / EP64 / ETP1 / CP2 (contiguous) / DP8 / MBS 1 |
-| Features | FA4 4.0.0b11 MLA latent CP (a2a), KDA chunkwise CP, MXFP8 with FP8 parameter gather, HybridEP, MoK, fused AttnRes / GDN / cross entropy, grad-reduce and param-gather overlap, Muon (release flags) |
+| Features | FA4 4.0.0b11 MLA latent CP (a2a), KDA chunkwise CP, MXFP8 with FP8 parameter gather, HybridEP, MoK, fused AttnRes / GDN / cross entropy, grad-reduce and param-gather overlap, Muon |
 
-Recorded run (50 iterations, 2026-11-04): 816 TFLOP/s/GPU mean over iterations
-3-50 (820.9 at iteration 50), peak 143.7 GB allocated and 166.2 GB device memory
-used per GPU, no NaN or skipped iterations, lm loss 13.44 -> 12.01. Compared
-with the text recipe, MDP rejects the dp_balanced packing scheduler and
-fine-grained activation offload; that run also left chunked optimizer-state
-offload and the fused MLA output gate off, which the recipe has since aligned
-with the text proxy recipe (results of the aligned recipe are not recorded yet).
+The recipe enables chunked optimizer-state offload and the fused MLA output
+gate. MDP uses fixed-shape batches and disables fine-grained activation
+offload. Throughput for this configuration is unmeasured.
 The 16 nodes must share one NVLink domain (EP64 spans every GPU and HybridEP
 sizes its domain from the ranks it can reach).
 

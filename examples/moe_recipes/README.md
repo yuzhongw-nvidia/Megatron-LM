@@ -7,9 +7,29 @@ This directory contains MoE training recipes. Each YAML file includes:
 - `ENV_VARS`: Environment variables expected by the runtime.
 - `ARGS`: Megatron-LM training arguments.
 
-See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides for the decoder recipes, measurement revisions and ARM64 build.
+See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides for the decoder recipes, benchmark settings and ARM64 build.
 
 ## Recipe Index
+
+### Kimi full-model benchmarks on 256 GB300 GPUs
+
+All four recipes use MXFP8, packed mock data, MBS1, TP1 and EP64. CP denotes
+the effective context-parallel group size. The PP4 recipes use ETP1.
+K3 PP4 exchanges latent MLA tensors with A2A8 at 64K and A2A8 plus a four-way
+ring at 256K. K3.1 uses 96-head cuDNN DSA with a latent all-gather.
+
+| Model | Packed length | Parallelism | GBS | Median TFLOP/s/GPU | Median step |
+|---|---|---|---:|---:|---:|
+| Kimi-K3 | [1M](kimi_k3/gb300/mxfp8_THD1M_256GPU_GTP64EP64CP128_muon.yaml) | GTP64, EGTP4, PP1, CP128 | 4 | **894.7** | 55.9167 s |
+| Kimi-K3 | [64K](kimi_k3/gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP8_muon.yaml) | PP4, CP8 | 256 | 877.9 | 58.8662 s |
+| Kimi-K3 | [256K](kimi_k3/gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP32_muon.yaml) | PP4, CP32 | 64 | 860.5 | 94.5596 s |
+| Kimi-K3.1 | [64K](kimi_k3p1/gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP16_muon.yaml) | PP4, CP16 | 256 | 638.0 | 69.4620 s |
+
+Throughput and step time are separate medians over optimizer steps 6–20 for
+GTP and 6–50 for PP4. The 1M GTP measurement includes benchmark launcher
+optimizations. [1M measurement details](kimi_k3/README.md#full-model-throughput-on-gb300)
+
+### Other recipes
 
 <table>
   <thead>
@@ -26,30 +46,12 @@ See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides
   <tbody>
     <tr>
       <td>Kimi-K3</td>
-      <td><a href="kimi_k3/gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP8_muon.yaml">GB300 MXFP8 THD 64K</a></td>
-      <td>256</td>
-      <td>1/4/64/8/1</td>
-      <td>1/256/65536</td>
-      <td>cuDNN KDA, MLA a2a8</td>
-      <td>877.9</td>
-    </tr>
-    <tr>
-      <td>Kimi-K3</td>
-      <td><a href="kimi_k3/gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP32_muon.yaml">GB300 MXFP8 THD 256K</a></td>
-      <td>256</td>
-      <td>1/4/64/32/1</td>
-      <td>1/64/262144</td>
-      <td>cuDNN KDA, MLA a2a8 + ring4</td>
-      <td>860.5</td>
-    </tr>
-    <tr>
-      <td>Kimi-K3</td>
       <td><a href="kimi_k3/gb300/mxfp8_THD1M_512GPU_TP4PP4EP64CP32_muon.yaml">GB300 MXFP8 THD 1M</a></td>
       <td>512</td>
       <td>4/4/64/32/1</td>
       <td>1/32/1048576</td>
       <td>cuDNN KDA configuration, MLA a2a8 + ring4</td>
-      <td>813 (historical FLA KDA, 2026-10-28, <code>5d15f3590</code>)</td>
+      <td>—</td>
     </tr>
     <tr>
       <td>Kimi-K3 9L proxy</td>
@@ -67,7 +69,7 @@ See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides
       <td>4/1/64/16/1</td>
       <td>1/32/524288</td>
       <td>cuDNN KDA configuration, MLA a2a8 + ring2</td>
-      <td>984.4 (historical FLA KDA, <code>d223af3eb</code>)</td>
+      <td>—</td>
     </tr>
     <tr>
       <td>Kimi-K3 9L proxy</td>
@@ -80,21 +82,12 @@ See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides
     </tr>
     <tr>
       <td>Kimi-K3.1</td>
-      <td><a href="kimi_k3p1/gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP16_muon.yaml">GB300 MXFP8 THD 64K</a></td>
-      <td>256</td>
-      <td>1/4/64/16/1</td>
-      <td>1/256/65536</td>
-      <td>cuDNN KDA and H96 sparse DSA, latent all-gather</td>
-      <td>638.0</td>
-    </tr>
-    <tr>
-      <td>Kimi-K3.1</td>
       <td><a href="kimi_k3p1/gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP64_muon.yaml">GB300 MXFP8 THD 256K</a></td>
       <td>256</td>
       <td>1/4/64/64/1</td>
       <td>1/64/262144</td>
       <td>cuDNN KDA and H96 sparse DSA, latent all-gather</td>
-      <td>— (cancelled before allocation)</td>
+      <td>—</td>
     </tr>
     <tr>
       <td>Kimi-K3.1 9L proxy</td>
@@ -103,7 +96,7 @@ See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides
       <td>1/1/64/8/1</td>
       <td>1/256/65536</td>
       <td>cuDNN KDA and H96 sparse DSA, latent all-gather</td>
-      <td>733.9 (PyTorch profiler run), 734.6 (Nsight run)</td>
+      <td>733.9 (PyTorch profiler), 734.6 (Nsight Systems)</td>
     </tr>
     <tr>
       <td>DeepSeek-V4-Pro</td>
@@ -274,3 +267,7 @@ See the [Kimi-K3](kimi_k3/README.md) and [Kimi-K3.1](kimi_k3p1/README.md) guides
 </table>
 
 Legend: TP = tensor parallel, PP = pipeline parallel, EP = expert parallel, CP = context parallel, ETP = expert tensor parallel, MBS = micro-batch size, GBS = global batch size, SL = sequence length, CG = CUDA graph, BSHD = fixed-length batch layout, THD = packed variable-length batch layout. The tuple orders are `TP/PP/EP/CP/ETP` and `MBS/GBS/SL`.
+
+Kimi-K3.1 GTP performance tuning is pending. On 256 GB300 GPUs the medians are
+512.6 TFLOP/s/GPU at 64K, 493.6 at 256K and 436.2 at 1M.
+[Kimi-K3.1 GTP measurements](kimi_k3p1/README.md#full-model-gtp-on-256-gb300-gpus)

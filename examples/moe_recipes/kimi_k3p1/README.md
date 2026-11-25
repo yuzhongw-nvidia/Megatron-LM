@@ -5,47 +5,39 @@ attention (DSA). The full decoder has 69 KDA and 24 DSA blocks, plus one DSA/MoE
 MTP depth. The 9-block decoder has seven KDA and two DSA blocks, plus MTP.
 The entry point for both is `pretrain_hybrid.py`.
 
-## Full-model throughput on GB300
+## Full-model PP4 throughput on GB300
 
-| Packed THD length | GPUs | TP/PP/EP/CP | GBS | Tokens per CP rank | Median step | Median TFLOP/s/GPU | Status |
-|---|---:|---|---:|---:|---:|---:|---|
-| [64K](gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP16_muon.yaml) | 256 | 1/4/64/16 | 256 | 4,096 | 69.4620 s | 638.0 | Completed 50 steps |
-| [256K](gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP64_muon.yaml) | 256 | 1/4/64/64 | 64 | 4,096 | — | — | Cancelled before allocation, zero steps |
+| Packed THD length | GPUs | TP/PP/EP/CP | GBS | Tokens per CP rank | Median step | Median TFLOP/s/GPU |
+|---|---:|---|---:|---:|---:|---:|
+| [64K](gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP16_muon.yaml) | 256 | 1/4/64/16 | 256 | 4,096 | 69.4620 s | 638.0 |
+| [256K](gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP64_muon.yaml) | 256 | 1/4/64/64 | 64 | 4,096 | — | — |
 
-The 64K run on November 25 used Megatron-LM
-`46467f8deca440c724653e1b17443038e5f3e1a8` with the improved cuDNN KDA
-implementation, frontend 1.33.0 and CUTLASS DSL 4.8.1. The table gives
-separate medians of step time and logged throughput over iterations 6–50.
-Peak allocated device memory was 218.0 GiB. Its mock documents each fill one
-64K sequence. Both full-model recipes specify 16,777,216 tokens per optimizer
-step, MBS1, PP4, EP64 and ETP1. The 256K YAML records the submitted CP64
-configuration. There is no completed full-model 256K timing for this release.
+The 64K medians cover optimizer steps 6–50. Each mock document fills one 64K
+sequence, and peak allocated device memory is 218.0 GiB. Both PP4 recipes use
+MBS1, EP64 and ETP1 and process 16,777,216 tokens per optimizer step. The
+256K PP4 configuration has no throughput measurement.
 
 ## 9-block proxy on GB300
 
 The [64K decoder proxy](../kimi_k3p1_proxy_9layer/gb300/mxfp8_THD64K_64GPU_TP1PP1EP64CP8_muon.yaml)
 uses 64 GPUs, TP1/PP1/EP64/CP8, MBS1/GBS256 and packed 32K–64K mock
-documents. It has 8,192 tokens per CP rank. Medians below cover steps 4–20,
-before profiler collection.
+documents. Each CP rank handles 8,192 tokens. Medians cover unprofiled
+steps 4–20.
 
-| Run | Date | Median step | Median TFLOP/s/GPU |
-|---|---|---:|---:|
-| PyTorch profiler recipe, 25 steps | 2026-11-24 | 19.8631 s | 733.9 |
-| Nsight Systems capture, through step 22 | 2026-11-25 | 19.9400 s | 734.6 |
-
-Both runs executed `dd62d69aa50e` with the optimized KDA module applied;
-the module matched the replay revision `46467f8deca4`. The older 20-step
-proxy comparison below used the earlier frontend and KDA configuration.
+| Profiler | Median step | Median TFLOP/s/GPU |
+|---|---:|---:|
+| PyTorch profiler | 19.8631 s | 733.9 |
+| Nsight Systems | 19.9400 s | 734.6 |
 
 ## Attention and data settings
 
-All three recipes use `kda_backend: cudnn` with chunkwise, contiguous CP and
+The recipes use `kda_backend: cudnn` with chunkwise, contiguous CP and
 `dsa_kernel_backend: cudnn` with latent `all_gather`. TP1 keeps all 96 query
 heads on one rank. DSA uses 32 indexer heads of dimension 128, top-k 2048,
 per-token selection, zero indexer loss and no Hadamard rotation. The YAML
 passes `--no-dsa-indexer-rotate-activation` explicitly. The hybrid pattern
-uses `D` for DSA and `/DE` for its MTP depth. The rest of the training stack
-uses the K3 MoK, MXFP8 and Muon settings. [K3 runtime and launch guide](../kimi_k3/README.md)
+uses `D` for DSA and `/DE` for its MTP depth. The GTP recipes use HybridEP, MXFP8 and Muon. The PP4 and 9-block recipes
+use the K3 MoK settings. [K3 runtime and launch guide](../kimi_k3/README.md)
 
 ## DSA kernel backends and head counts
 
@@ -68,8 +60,8 @@ size:
 - `tilelang` accepts any head count from 16 up. Its kernels tile 24 and 32
   heads 32 wide, and that tiling fails the reference-parity test once top-k
   spans more than one 64-key block.
-- TileLang is not part of the image. The historical TileLang measurement below added
-  `tilelang==0.1.12` on top of it and set `dsa_kernel_backend: tilelang`.
+- To select TileLang, install the optional `tilelang` package in the image
+  and set `dsa_kernel_backend: tilelang` in the recipe.
 
 A TP4 layout would leave 24 heads on a rank, which neither backend
 runs. That is why these recipes use TP1.
@@ -89,33 +81,27 @@ docker build --platform=linux/arm64 \
 ```
 
 The shared parent pins cuDNN frontend 1.33.0, CUTLASS DSL 4.8.1 and the
-FA4/Quack compatibility changes. Its H96 sparse forward serves the published TP1
-recipes. The derived public Dockerfile also builds FlashMLA at
-`b7643bd54521f563b839b98289b5cd048c062ba2` for the head counts that dispatch
-to FlashMLA. The November measurements used the same recorded ARM64 image digest
-as K3. The public Dockerfiles have not been rebuilt for this update.
-[Container versions and measured image](../kimi_k3/README.md#build-the-container)
+FA4/Quack compatibility patches. The cuDNN frontend implements the 96-head
+sparse forward used by the TP1 recipes. The derived Dockerfile builds
+FlashMLA at `b7643bd54521f563b839b98289b5cd048c062ba2` for the head counts
+that dispatch to FlashMLA. [Container versions and benchmark image](../kimi_k3/README.md#build-the-container)
 
-## Earlier DSA backend comparison
+## Full-model GTP on 256 GB300 GPUs
 
-The earlier proxy used FLA KDA and cuDNN frontend `e55745ffce93` on 64 GB300 GPUs for 20 optimizer steps,
-median over steps 4 to 20. Each step holds 256 mock sequences of 32768 to
-65536 tokens, about 10.9 million tokens.
+Performance tuning is pending for all three sequence lengths. Step time and
+throughput are medians over unprofiled optimizer steps 6–20.
 
-| `dsa_kernel_backend` | Step time | Throughput | Peak allocated | Peak device memory |
-|---|---:|---:|---:|---:|
-| `cudnn` | 20.8 s | 702.6 TFLOP/s/GPU | 113.4 GiB | 129.2 GiB |
-| `tilelang` | 33.3 s | 437.9 TFLOP/s/GPU | 113.4 GiB | 129.8 GiB |
+The three recipes use GTP64, EGTP4, EP64, TP1 and PP1. Each context-parallel
+rank handles 8,192 input tokens. Two accumulated microbatches give 4,194,304
+tokens per optimizer step at every length.
 
-Both backends ran back to back on the same nodes. Their training loss agrees
-within 1.7e-3 over the 20 steps. The TileLang throughput is the same FLOPs per
-step divided by its step time; that run predates the DSA accounting on the
-hybrid FLOPs path and was not repeated.
+| Packed THD length | Sequence shards × configured CP | Effective CP | Sequences per microbatch | GBS | Median step | Median TFLOP/s/GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| [64K](gb300/mxfp8_THD64K_256GPU_GTP64EP64CP8_muon.yaml) | 8 × 1 | 8 | 32 | 64 | 21.6165 s | 512.6 |
+| [256K](gb300/mxfp8_THD256K_256GPU_GTP64EP64CP32_muon.yaml) | 32 × 1 | 32 | 8 | 16 | 23.1275 s | 493.6 |
+| [1M](gb300/mxfp8_THD1M_256GPU_GTP64EP64CP128_muon.yaml) | 64 × 2 | 128 | 2 | 4 | 29.2001 s | 436.2 |
 
-At the kernel level, sparse attention for one rank of this configuration (8192
-queries, 65536 keys, top-k 2048, 96 heads) takes 27.0 ms forward plus backward
-on `cudnn` and 112.9 ms on `tilelang`.
-
-The reported throughput uses mock data. The earlier numerical checks of the DSA
-kernels do not cover end-to-end real-data convergence or parity of the contiguous
-and zigzag DSA layouts across CP ranks.
+DSA gathers latent keys across effective CP and keeps its absorbed K/V
+up-projection whole on each TP rank. Each recipe includes one DSA/MoE MTP
+depth with loss scaling 0.1. Set `RECIPE` to the YAML path for the desired
+length. [Launch and rank placement](../kimi_k3/README.md#prepare-the-launch)

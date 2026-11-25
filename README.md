@@ -122,16 +122,28 @@ Megatron-LM/
 
 The [NVIDIA Megatron Bridge Performance Summary](https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary.html) publishes training throughput, system configurations, parallelism settings, and links to [performance recipes and reproduction instructions](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/scripts/performance). Use the container and matching code version specified by those instructions when reproducing a result.
 
-Selected results from the **26.08.01 NeMo container** (August 2026):
+The Kimi-K3 benchmark uses cuDNN KDA and FlashAttention-4 MLA. The Megatron
+Bridge benchmarks use the **26.08.01 NeMo container**.
 
 | Model | System | GPUs | Precision | Sequence length | Tokens/s/GPU | Model TFLOPs/s/GPU |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
+| [Kimi-K3 (GTP)](examples/moe_recipes/kimi_k3/README.md#full-model-throughput-on-gb300) | GB300 | 256 | MXFP8 | 1,048,576 | 293 | **894.7** |
 | DeepSeek-V3 | DGX-GB300 | 256 | MXFP8 | 4,096 | 6,288 | 1,636 |
 | DeepSeek-V3 | DGX-GB200 | 256 | MXFP8 | 4,096 | 4,912 | 1,277 |
 | Qwen3-235B-A22B | DGX-GB300 | 256 | MXFP8 | 4,096 | 8,832 | 1,306 |
 | Nemotron 3 Ultra | DGX-GB300 | 256 | NVFP4 | 8,192 | 3,744 | 1,348 |
 
-See the summary for the full batch sizes and parallelism configurations. MoE benchmarks use force-balanced expert routing and do not drop tokens. These results measure performance under the published benchmark conditions; throughput depends on the model, precision, hardware, and configuration.
+Kimi-K3 uses GTP64, EGTP4, EP64 and effective CP128 in a single
+pipeline stage. With four packed 1M sequences per optimizer step, the median
+step time is 55.9167 s over steps 6–20.
+
+The Bridge summary lists the other models' batch sizes and parallelism settings.
+The MoE benchmarks use force-balanced routing and retain all tokens. Throughput
+depends on the model, precision, hardware and configuration.
+
+Kimi-K3.1 GTP tuning is pending. Median throughput on 256 GB300 GPUs is
+512.6 TFLOP/s/GPU at 64K, 493.6 at 256K and 436.2 at 1M.
+[Kimi-K3.1 measurements](examples/moe_recipes/kimi_k3p1/README.md#full-model-gtp-on-256-gb300-gpus)
 
 # Roadmaps
 
