@@ -24,7 +24,7 @@ CUDA graph behavior is set by three orthogonal flags:
 | Flag | Values | Purpose |
 |---|---|---|
 | `--cuda-graph-impl` | `none` / `local` / `transformer_engine` / `full_iteration` | Which capture backend or strategy to use |
-| `--cuda-graph-modules` | `attn` / `mlp` / `moe` / `moe_router` / `moe_preprocess` / `mamba` | Per-layer **training** capture coverage; multi-valued and only meaningful for `local` and `transformer_engine` |
+| `--cuda-graph-modules` | `attn` / `mlp` / `moe` / `moe_router` / `moe_preprocess` / `moe_router_latent_proj` / `mamba` | Per-layer **training** capture coverage; multi-valued and only meaningful for `local` and `transformer_engine` |
 | `--inference-cuda-graph-scope` | `none` / `layer` / `block` | Granularity of CUDA graphs during **inference**; only `local` supports non-`none` values |
 
 Supported combinations:
@@ -69,6 +69,7 @@ Operationally, this path is tightly integrated into MCore training and inference
 | `moe` | `TransformerLayer._forward_mlp()` for MoE layers (drop-and-pad only) |
 | `moe_router` | MoE router + shared experts (if not EP-comm-overlapped) |
 | `moe_preprocess` | `MoELayer.preprocess()` — must be paired with `moe_router` |
+| `moe_router_latent_proj` | Router and `fc1_latent_proj` in one local training graph. Dispatcher metadata preparation, dispatch, experts, combine and `fc2_latent_proj` execute eagerly. Combine with `attn` for hybrid AttnRes. Whole-MoE recomputation supports MXFP8. TE delayed scaling requires eager execution of this region during recomputation. |
 | `mamba` | Mamba SSM layer |
 
 **Example — MoE model, capture attention and router:**

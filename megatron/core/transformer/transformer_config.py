@@ -1626,7 +1626,7 @@ class TransformerConfig(ModelParallelConfig):
     cuda_graph_modules: Union[str, CudaGraphModule, List[str], List[CudaGraphModule]] = "full"
     """Selects training capture coverage within per-layer CUDA graphs (local and
     transformer_engine implementations).
-    Valid values are "attn", "mlp", "moe", "moe_router", "moe_preprocess", and "mamba":
+    Available scopes:
     "attn": captures operations in TransformerLayer._forward_attention().
     "mlp": captures operations in TransformerLayer._forward_mlp() for a dense layer.
     "moe": captures operations in TransformerLayer._forward_mlp() for a MoE layer.
@@ -1634,6 +1634,8 @@ class TransformerConfig(ModelParallelConfig):
     including the shared experts if they are not overlapped with EP comm.
     "moe_preprocess": captures operations in MoELayer.preprocess(). Must be used together with
     "moe_router".
+    "moe_router_latent_proj": one local graph for routing and the input latent projection.
+    Dispatcher preprocessing, experts, combine and the output projection run eagerly.
     "mamba": captures the mamba layer.
     An empty list means capturing the whole Transformer layer.
     This field is meaningless when cuda_graph_impl="full_iteration" and must be empty.
@@ -2357,7 +2359,7 @@ class TransformerConfig(ModelParallelConfig):
         that live inside a sublayer (e.g. core_attn), MoE (incl. shared-expert
         overlap), fine-grained activation offloading, and MTP in the standard
         or hybrid last-stage placement. Everything rejected below either has no
-        mechanism yet (CUDA graphs, full recompute, EP-overlap fine-grained
+        mechanism yet (broader graph scopes, full recompute, EP-overlap fine-grained
         schedule, zero-layer virtual chunks, per-layer CP layout conversion,
         wide residuals, shortcut MoE blocks) or
         would silently bypass the AttnRes residual interception (fused residual
@@ -2480,13 +2482,15 @@ class TransformerConfig(ModelParallelConfig):
             if not (
                 self.is_hybrid_model
                 and self.cuda_graph_impl == "local"
-                and scopes == [CudaGraphModule.attn]
+                and CudaGraphModule.attn in scopes
+                and set(scopes) <= {CudaGraphModule.attn, CudaGraphModule.moe_router_latent_proj}
                 and not legacy
                 and not full
                 and self.cuda_graph_scope is None
             ):
                 unsupported.append(
-                    f"cuda_graph_impl={self.cuda_graph_impl!r} (requires hybrid local attn)"
+                    f"cuda_graph_impl={self.cuda_graph_impl!r} (requires hybrid local attn, "
+                    "optionally with moe_router_latent_proj)"
                 )
             elif "gdn" in (self.recompute_modules or []):
                 unsupported.append("whole KDA recompute inside an attention graph (use gdn_norm_out)")
@@ -5441,6 +5445,40 @@ class TransformerConfig(ModelParallelConfig):
             "full_iteration",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
 
+        if (
+            self.cuda_graph_impl != "none"
+            and CudaGraphModule.moe_router_latent_proj in self.cuda_graph_modules
+        ):
+            if (
+                self.cuda_graph_impl != "local"
+                or not self.moe_latent_size
+                or not self.num_moe_experts
+            ):
+                raise ValueError(
+                    "moe_router_latent_proj requires local CUDA graphs and latent MoE."
+                )
+            if {
+                CudaGraphModule.moe,
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            } & set(self.cuda_graph_modules):
+                raise ValueError("moe_router_latent_proj overlaps other MoE CUDA graph scopes.")
+            if self.moe_megakernel_backend or self.moe_virtual_expert_load_balance:
+                raise ValueError("moe_router_latent_proj requires the standard MoE routing path.")
+            if self.moe_shared_expert_overlap or self.overlap_moe_expert_parallel_comm:
+                raise ValueError("moe_router_latent_proj requires non-overlapped MoE execution.")
+            if (
+                self.fp8 is not None
+                and self.fp8_recipe == Fp8Recipe.delayed
+                and (
+                    self.recompute_granularity == "full" or "moe" in (self.recompute_modules or ())
+                )
+            ):
+                raise ValueError(
+                    "moe_router_latent_proj with MoE recomputation cannot replay the per-forward "
+                    "Transformer Engine delayed-scaling metadata queue."
+                )
+
         if self.cuda_graph_thd_max_packed_sequences is not None:
             # Dev's --thd-max-packed-sequences already provides a static THD capacity with its own
             # padding and graph path, so the two capacity settings must not be combined.
@@ -5495,6 +5533,7 @@ class TransformerConfig(ModelParallelConfig):
                 is_whole_moe_cuda_graph_scope(self.cuda_graph_modules)
                 or CudaGraphModule.moe_router in self.cuda_graph_modules
                 or CudaGraphModule.moe_preprocess in self.cuda_graph_modules
+                or CudaGraphModule.moe_router_latent_proj in self.cuda_graph_modules
             )
         ):
             raise ValueError(

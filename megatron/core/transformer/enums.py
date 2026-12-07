@@ -73,6 +73,7 @@ class CudaGraphModule(enum.Enum):
     moe_router = 4  # Captures MoE router part
     moe_preprocess = 5  # Captures MoE preprocessing part (requires moe_router)
     mamba = 6  # Captures Mamba layers
+    moe_router_latent_proj = 7  # Router and input latent projection, before the dispatcher
 
 
 # Deprecated: use CudaGraphModule instead. Retained only for checkpoint backward compat.

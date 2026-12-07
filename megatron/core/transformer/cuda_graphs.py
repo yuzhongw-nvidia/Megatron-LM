@@ -37,6 +37,8 @@ from megatron.core.packed_seq_params import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
+    _activation_recompute_context,
+    _fork_rng,
     cudagraph_needs_generator_registration,
     get_all_rng_states,
     get_cuda_rng_tracker,
@@ -227,9 +229,7 @@ _GTP_RUNNER_STREAMS: List[torch.cuda.Stream] = []
 
 
 def get_gtp_runner_streams() -> List[torch.cuda.Stream]:
-    """Replay streams of all GTP CG runners; finalize_model_grads waits on these
-    (tail = captured Phase 2 main_grad.add_) before reading main_grad.
-    """
+    """Distinct GTP replay streams to join before reading main_grad."""
     return _GTP_RUNNER_STREAMS
 
 
@@ -675,8 +675,14 @@ class _CudagraphGlobalRecord:
         if not cls.cudagraph_created and not cls.cudagraph_record:
             return
 
+        # The force-balanced router draws from the expert-parallel generator. Internal
+        # warmups must not advance the next training microbatch's routing sequence.
+        preserve_rng = not cls.cudagraph_created and any(
+            record[0].captures_router_latent_projection for record in cls.cudagraph_record
+        )
         try:
-            return cls._create_cudagraphs()
+            with _fork_rng() if preserve_rng else nullcontext():
+                return cls._create_cudagraphs()
         finally:
             # A failed capture must not leave DDP hooks disabled for subsequent backwards.
             if is_graph_capturing():
@@ -1043,7 +1049,12 @@ class _CudagraphReplayNode(torch.autograd.Function):
         outputs = []
         for output in runner.fwd_graph_output_surface:
             alias = output.detach()
-            if hasattr(output, "can_skip_replay_copy"):
+            if runner.captures_router_latent_projection:
+                # The eager dispatcher can retain all three tensors, including the Boolean map.
+                # Hand it ordinary storage before the next graph reuses the captured addresses.
+                alias = alias.clone()
+                alias.can_skip_replay_copy = False
+            elif hasattr(output, "can_skip_replay_copy"):
                 alias.can_skip_replay_copy = output.can_skip_replay_copy
             outputs.append(alias)
         return tuple(outputs)
@@ -1131,8 +1142,10 @@ class _CudaGraphRunner(torch.nn.Module):
         '_CudagraphGlobalRecord', and 'create_cudagraphs()' is called."""
 
         super().__init__()
+        from megatron.core.transformer.moe.moe_layer import _RouterAndLatentProjection
 
         self.base_module = base_module
+        self.captures_router_latent_projection = isinstance(base_module, _RouterAndLatentProjection)
         self.mempool = mempool
 
         self.fwd_graph_input_arg_metas = [ArgMetadata(a) for a in fwd_graph_input_args]
@@ -1159,6 +1172,7 @@ class _CudaGraphRunner(torch.nn.Module):
         self.needs_recompute_param_discovery = False
         self.use_stream = False
         self.gtp_remat = False
+        self.gtp_recompute_forward = False
         # Populated by create_bwd_graph: one entry per captured GTP wgrad-finalization occurrence.
         # Repeated parameters intentionally appear more than once so replay matches eager DDP
         # grad-ready accounting.
@@ -1198,16 +1212,26 @@ class _CudaGraphRunner(torch.nn.Module):
             self.gtp_remat = self.base_module.config.gtp_weight_remat_size > 1
 
             if self.gtp_remat:
+                if self.captures_router_latent_projection:
+                    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+                        in_activation_recompute_phase,
+                    )
+
+                    self.gtp_recompute_forward = in_activation_recompute_phase()
                 # Ensure internal warmup (inside create_fwd_graph) has >= 2 steps
                 # for GTP: 1st builds chain + tickets, 2nd exercises prefetch path.
                 self.num_warmup_steps = max(self.num_warmup_steps, 2)
 
                 self.use_stream = True
                 self.stream = _get_cuda_graph_stream()
-                self.fwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
-                self.bwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
-                # Registered for finalize_model_grads to wait on (Phase 2 fence).
-                _GTP_RUNNER_STREAMS.append(self.stream)
+                # Only this rank's streams wait on these graph nodes. IPC events
+                # draw from a limited driver resource shared by all live runners.
+                self.fwd_completion_event = torch.cuda.Event(external=True)
+                self.bwd_completion_event = torch.cuda.Event(external=True)
+                # Runners share a bounded stream pool. One fence per stream covers
+                # the captured gradient additions from every runner enqueued on it.
+                if self.stream not in _GTP_RUNNER_STREAMS:
+                    _GTP_RUNNER_STREAMS.append(self.stream)
 
             if self.fp8_enabled:
                 self.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
@@ -1341,6 +1365,12 @@ class _CudaGraphRunner(torch.nn.Module):
         self.fwd_graph_outputs = tree_map(weakref_output, self.fwd_graph_outputs)
         self.fwd_graph_output_surface = tree_map(weakref_output, self.fwd_graph_output_surface)
 
+    def _run_capture_forward(self, *args, **kwargs):
+        # Capture runs later, outside the original checkpoint. GTP must wait on the
+        # recompute gather event for fc1 in that forward, and the normal event otherwise.
+        with _activation_recompute_context() if self.gtp_recompute_forward else nullcontext():
+            return self.func(*args, **kwargs)
+
     def create_fwd_graph(self, args, kwargs, outputs=None, clone_inputs=True):
         """Create a fwd cudagraph for this runner. Should be called inside
         'create_cudagraphs()'."""
@@ -1382,7 +1412,10 @@ class _CudaGraphRunner(torch.nn.Module):
         # cache the moe aux loss if needed, which is accumulated inside the forward pass
         from megatron.core.transformer.transformer_layer import MoETransformerLayer
 
-        is_moe = isinstance(self.base_module, MoETransformerLayer)
+        is_moe = (
+            isinstance(self.base_module, MoETransformerLayer)
+            or self.captures_router_latent_projection
+        )
         if is_moe:
             from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 
@@ -1487,7 +1520,7 @@ class _CudaGraphRunner(torch.nn.Module):
 
                         warmup_args = tree_map(clone_ten, self.fwd_graph_input_args)
                         warmup_kwargs = tree_map(clone_ten, self.fwd_graph_input_kwargs)
-                        warmup_outputs = self.func(*warmup_args, **warmup_kwargs)
+                        warmup_outputs = self._run_capture_forward(*warmup_args, **warmup_kwargs)
 
                     if self.grad_enabled:
                         warmup_outputs = self.get_tensors(warmup_outputs)
@@ -1541,7 +1574,7 @@ class _CudaGraphRunner(torch.nn.Module):
                     ),
                 ):
 
-                    fwd_graph_outputs = self.func(
+                    fwd_graph_outputs = self._run_capture_forward(
                         *self.fwd_graph_input_args, **self.fwd_graph_input_kwargs
                     )
 
@@ -1606,7 +1639,11 @@ class _CudaGraphRunner(torch.nn.Module):
                 so that a corresponding backward node may be registered in the autograd graph."""
 
             # Preserve only forward buffers whose lifetime crosses into backward capture.
-            self._weakref_forward_buffers(preserve_forward_to_backward_lifetimes=True)
+            self._weakref_forward_buffers(
+                preserve_forward_to_backward_lifetimes=(
+                    self.grad_enabled or not self.captures_router_latent_projection
+                )
+            )
 
             if self.needs_recompute_param_discovery:
                 self.params_to_backprop = self.get_connected_params(warmup_outputs)
@@ -1623,6 +1660,8 @@ class _CudaGraphRunner(torch.nn.Module):
             # restore cached buffers
             for buf_copy, buf in zip(buffer_backup, self.base_module.buffers()):
                 buf.copy_(buf_copy)
+        elif self.captures_router_latent_projection and not self.grad_enabled:
+            self._weakref_forward_buffers(preserve_forward_to_backward_lifetimes=False)
 
         if is_moe:
             for name, cached_values in cached_aux_losses.items():
@@ -2157,15 +2196,18 @@ class CudaGraphManager(torch.nn.Module):
                 runner = self.custom_cudagraphs_lookup_table[cache_key]
             else:
                 # Todo: For training, we could also cache runners based on input shape.
-                # If autograd is currently disabled, it doesnt matter if a runner was created
-                # with or without autograd, so just get the first fwd ready runner.
+                # Router statistics are grad-mode dependent: checkpoint forward and
+                # recompute must select distinct runners even when their inputs match.
                 require_grad = self.need_backward and torch.is_grad_enabled()
 
                 def is_valid(r):
                     return (
                         r.status == _GraphStatus.FWD_READY
                         and not r.get_mismatch_errors(args, kwargs)
-                        and (not require_grad or r.grad_enabled)
+                        and (
+                            r.grad_enabled == require_grad
+                            or (not require_grad and not r.captures_router_latent_projection)
+                        )
                     )
 
                 # We must choose the first available runner, as the order of

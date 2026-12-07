@@ -52,7 +52,7 @@ from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualEx
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import internal_api, make_viewless_tensor, nvtx_range_pop, nvtx_range_push
 
 try:
     import flashinfer  # pylint: disable=unused-import
@@ -194,6 +194,31 @@ class MoESubmodules:
     router: RouterBuilder = TopKRouter
 
 
+class _RouterAndLatentProjection(MegatronModule):
+    """Local graph view of the two modules that consume the normalized MoE input."""
+
+    def __init__(self, layer):
+        super().__init__(layer.config)
+        self.router = layer.router
+        self.fc1_latent_proj = layer.fc1_latent_proj
+
+    @property
+    def layer_number(self):
+        # The enclosing TransformerLayer can assign this after constructing its MoELayer.
+        return self.router.layer_number
+
+    def forward(self, hidden_states, padding_mask, input_ids, packed_seq_params):
+        probs, routing_map = apply_module(self.router)(
+            hidden_states, padding_mask, input_ids=input_ids, packed_seq_params=packed_seq_params
+        )
+        latent, _ = self.fc1_latent_proj(hidden_states)
+        # TE returns a view of the GEMM output. Its base would keep that storage
+        # alive for every pipeline microbatch after the runner weakrefs the output.
+        latent = make_viewless_tensor(latent, requires_grad=latent.requires_grad, keep_graph=True)
+        # The local graph runner records backward through output zero.
+        return latent, probs, routing_map
+
+
 class BaseMoELayer(MegatronModule, ABC):
     """Base class for a mixture of experts layer.
 
@@ -290,12 +315,20 @@ class MoELayer(BaseMoELayer):
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
         )
-        # Hybrid AttnRes calls the eager MoE branch directly under attention-only
-        # capture. That branch still owns its whole-MoE checkpoint.
+        # The whole-MoE checkpoint stays outside an inner router/projection graph.
+        # Hybrid AttnRes also owns its checkpoint under attention-only capture.
+        graph_router_latent = (
+            config.cuda_graph_impl == "local"
+            and CudaGraphModule.moe_router_latent_proj in config.cuda_graph_modules
+        )
         self.moe_layer_recompute = (
             config.recompute_granularity == 'selective'
             and "moe" in config.recompute_modules
-            and (config.cuda_graph_impl != 'local' or config.enable_attention_residuals)
+            and (
+                config.cuda_graph_impl != 'local'
+                or config.enable_attention_residuals
+                or graph_router_latent
+            )
         )
         self.shared_experts_recompute = (
             config.recompute_granularity == 'selective'
@@ -512,6 +545,18 @@ class MoELayer(BaseMoELayer):
                 )
             self._setup_inference_mode(pg_collection)
 
+        self._router_latent_graph = None
+        if graph_router_latent:
+            from megatron.core.transformer.cuda_graphs import CudaGraphManager
+
+            region = _RouterAndLatentProjection(self)
+            self.router_latent_graph_manager = CudaGraphManager(
+                config, region, function_name="forward", pg_collection=pg_collection
+            )
+            # Register only the manager on the parent. The wrapped method owns the graph
+            # view, so state dicts and GTP still see the original router/projection names.
+            self._router_latent_graph = region.forward
+
         # Cudagraph tensor store for resuming the forward pass from the end of the cudagraph.
         self.cudagraph_tensor_store = MoECudaGraphTensorStore()
         self.fwd_execution_map = ["route", "expert_compute", "postprocess"]
@@ -603,6 +648,15 @@ class MoELayer(BaseMoELayer):
             )
         return value
 
+    def _prepare_router_inputs(self, hidden_states, padding_mask, input_ids):
+        padding_mask = self._align_batch_first_to_sequence_parallel(padding_mask, hidden_states)
+        input_ids = self._align_batch_first_to_sequence_parallel(input_ids, hidden_states)
+        if padding_mask is not None:
+            padding_mask = padding_mask.transpose(0, 1).bool()
+        if self.config.moe_megakernel_backend is None:
+            hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
+        return hidden_states, padding_mask, input_ids
+
     @maybe_skip_or_early_return_by_cudagraph("route")
     def route(
         self,
@@ -617,12 +671,9 @@ class MoELayer(BaseMoELayer):
         producing routing probabilities and a mapping. The input padding mask is batch-first;
         routing consumes it sequence-first to align with ``hidden_states``.
         """
-        padding_mask = self._align_batch_first_to_sequence_parallel(padding_mask, hidden_states)
-        input_ids = self._align_batch_first_to_sequence_parallel(input_ids, hidden_states)
-        if padding_mask is not None:
-            padding_mask = padding_mask.transpose(0, 1).bool()
-        if self.config.moe_megakernel_backend is None:
-            hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
+        hidden_states, padding_mask, input_ids = self._prepare_router_inputs(
+            hidden_states, padding_mask, input_ids
+        )
         probs, routing_map = apply_module(self.router)(
             hidden_states, padding_mask, input_ids=input_ids, packed_seq_params=packed_seq_params
         )
@@ -673,6 +724,12 @@ class MoELayer(BaseMoELayer):
         # Project the hidden_states from hidden dimension down to latent dimension.
         if self.config.moe_latent_size:
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
+        return self._prepare_dispatch(
+            hidden_states, probs, routing_map, padding_mask, packed_seq_params
+        )
+
+    def _prepare_dispatch(self, hidden_states, probs, routing_map, padding_mask, packed_seq_params):
+        """Prepare backend-owned metadata on the eager side of the router/projection graph."""
         if self.config.moe_megakernel_backend is None:
             if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
                 # Only flex takes the mask (dropless HybridEP and NCCL EP exclude
@@ -692,6 +749,37 @@ class MoELayer(BaseMoELayer):
                     hidden_states, routing_map, probs
                 )
         return hidden_states, probs
+
+    def _route_for_dispatch(self, layer_input, padding_mask, input_ids, packed_seq_params):
+        if self._router_latent_graph is None or not self.training:
+            probs, routing_map = self.route(
+                layer_input, padding_mask, input_ids, packed_seq_params=packed_seq_params
+            )
+            return self.preprocess(
+                layer_input, probs, routing_map, padding_mask, packed_seq_params=packed_seq_params
+            )
+
+        hidden_states, router_mask, router_ids = self._prepare_router_inputs(
+            layer_input, padding_mask, input_ids
+        )
+        # TopKRouter only reads the runtime CP group for auxiliary losses. Keep the full
+        # THD packing plan and its mutable dispatcher caches on the eager side.
+        router_params = packed_seq_params
+        if type(self.router) is TopKRouter and packed_seq_params is not None:
+            router_params = None
+            if packed_seq_params.local_cp_size is not None:
+                router_params = PackedSeqParams(
+                    local_cp_size=packed_seq_params.local_cp_size,
+                    cp_group=packed_seq_params.cp_group,
+                    cp_singleton_group=packed_seq_params.cp_singleton_group,
+                )
+        latent, probs, routing_map = self._router_latent_graph(
+            hidden_states=hidden_states,
+            padding_mask=router_mask,
+            input_ids=router_ids,
+            packed_seq_params=router_params,
+        )
+        return self._prepare_dispatch(latent, probs, routing_map, padding_mask, packed_seq_params)
 
     @staticmethod
     def _num_token_rows_from_moe_hidden_states(hidden_states: torch.Tensor) -> int:
@@ -941,15 +1029,8 @@ class MoELayer(BaseMoELayer):
                             self._num_token_rows_from_moe_hidden_states(layer_input)
                         )
 
-                    probs, routing_map = self.route(
-                        layer_input, padding_mask, input_ids, packed_seq_params=packed_seq_params
-                    )
-                    hidden_states, probs = self.preprocess(
-                        layer_input,
-                        probs,
-                        routing_map,
-                        padding_mask,
-                        packed_seq_params=packed_seq_params,
+                    hidden_states, probs = self._route_for_dispatch(
+                        layer_input, padding_mask, input_ids, packed_seq_params
                     )
 
                     if self.run_shared_experts_after_router:

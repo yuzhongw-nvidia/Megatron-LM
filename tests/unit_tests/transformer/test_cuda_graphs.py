@@ -121,7 +121,8 @@ def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
 def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failure_phase):
     """Propagate capture errors while restoring only the state started by this call."""
     monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
-    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_record", [object()])
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_record", [])
+    _CudagraphGlobalRecord.record_bwd_graph(SimpleNamespace(captures_router_latent_projection=False))
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_CAPTURING", False)
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_WARMUP", False)
     monkeypatch.setattr(cuda_graphs_module, "HAVE_TE_GRAPHS", True)
@@ -227,7 +228,7 @@ class TestCudaGraphSavedTensorObserver:
         original_save = torch.autograd.function.FunctionCtx.save_for_backward
         record._enable_saved_tensors_observer()
         observing_save = torch.autograd.function.FunctionCtx.save_for_backward
-        record.cudagraph_record = [object()]
+        record.record_bwd_graph(SimpleNamespace(captures_router_latent_projection=False))
         capture_stats = {"time": 1.0}
 
         def capture(cls):

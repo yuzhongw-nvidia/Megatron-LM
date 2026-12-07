@@ -27,11 +27,13 @@ def test_weakref_failure_retains_tensor_without_distributed_initialization(monke
     torch.testing.assert_close(result, torch.ones(4, dtype=torch.float64))
 
 
-def test_replay_registers_output_hooks_on_each_backward_node(monkeypatch):
+@pytest.mark.parametrize("copies_outputs", [False, True])
+def test_replay_registers_output_hooks_on_each_backward_node(monkeypatch, copies_outputs):
     static_in, static_out, grad_in, grad_out = (torch.empty(3) for _ in range(4))
     static_out.can_skip_replay_copy = False
     runner = SimpleNamespace(
         status=cuda_graphs._GraphStatus.FWD_READY,
+        captures_router_latent_projection=copies_outputs,
         fwd_graph_input_surface=(static_in,),
         fwd_graph_output_surface=(static_out,),
         static_grad_inputs=(grad_in,),
@@ -50,10 +52,34 @@ def test_replay_registers_output_hooks_on_each_backward_node(monkeypatch):
     for step in range(3):
         x = (torch.arange(3.0) + step).requires_grad_()
         (out,) = cuda_graphs._CudagraphReplayNode.apply(runner, False, x)
-        assert out.data_ptr() == static_out.data_ptr()
+        assert (out.data_ptr() != static_out.data_ptr()) == copies_outputs
         assert out.can_skip_replay_copy is False
         out.register_hook(lambda grad, step=step: callbacks.append(step))
         runner.status = cuda_graphs._GraphStatus.BWD_READY
         out.square().sum().backward()
         torch.testing.assert_close(x.grad, 18 * x.detach())
     assert callbacks == [0, 1, 2]
+
+
+def test_gtp_graph_events_are_process_local_and_each_stream_is_registered_once(monkeypatch):
+    from megatron.core.transformer.module import MegatronModule
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    config = TransformerConfig(
+        num_layers=1, hidden_size=16, num_attention_heads=1, tensor_parallel_num_weight_shards=2
+    )
+    module = MegatronModule(config)
+    first, second = object(), object()
+    streams = iter((first, second, first))
+    monkeypatch.setattr(cuda_graphs, "_get_cuda_graph_stream", lambda: next(streams))
+    monkeypatch.setattr(cuda_graphs, "_GTP_RUNNER_STREAMS", [])
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda *, external=False, interprocess=False: (external, interprocess),
+    )
+    for _ in range(3):
+        runner = cuda_graphs._CudaGraphRunner(module, None, (), {}, module.forward, True)
+        assert runner.fwd_completion_event == runner.bwd_completion_event == (True, False)
+
+    assert cuda_graphs.get_gtp_runner_streams() == [first, second]

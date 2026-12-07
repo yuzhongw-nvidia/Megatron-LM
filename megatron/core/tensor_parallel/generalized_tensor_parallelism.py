@@ -300,9 +300,9 @@ def set_cuda_graph_modules(
     global _CUDA_GRAPH_MODULES, _MOE_SHARED_EXPERT_OVERLAP, _FULL_ITERATION
     _MOE_SHARED_EXPERT_OVERLAP = bool(moe_shared_expert_overlap)
     _FULL_ITERATION = cuda_graph_impl == "full_iteration"
-    if _FULL_ITERATION:
+    if _FULL_ITERATION or cuda_graph_impl == "none":
         _CUDA_GRAPH_MODULES = None  # scope unused
-    elif cuda_graph_impl != "none" and not scope:
+    elif not scope:
         _CUDA_GRAPH_MODULES = set(_ALL_LAYER_SCOPE_TAGS)  # graph every layer
     else:
         _CUDA_GRAPH_MODULES = set(scope) if scope else None
@@ -346,7 +346,9 @@ def _classify_param_chain(param_name: str) -> str:
         return U
 
     # MoE latent projections.
-    if ".mlp.fc1_latent_proj." in n or ".mlp.fc2_latent_proj." in n:
+    if ".mlp.fc1_latent_proj." in n:
+        return G if scope.intersection({"moe_router", "moe_router_latent_proj"}) else U
+    if ".mlp.fc2_latent_proj." in n:
         return G if "moe_router" in scope else U
 
     if ".mlp.shared_experts." in n:

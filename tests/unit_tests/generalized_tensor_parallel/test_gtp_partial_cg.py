@@ -59,6 +59,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     from megatron.core.transformer.transformer_config import TransformerConfig
     from megatron.core.transformer.transformer_layer import MoETransformerLayer
 
+    router_input_projection = "moe_router_latent_proj" in partial_cg_modules
     latent_projection_case = "moe_latent_proj" in opt_in_modules
     hidden = 256 if latent_projection_case else 4096
     num_heads = 8 if latent_projection_case else 32
@@ -102,6 +103,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             pipeline_model_parallel_size=1,
             gtp_weight_remat_size=gtp_degree,
             gtp_remat_opt_in_modules=opt_in_modules,
+            recompute_granularity="selective" if router_input_projection else None,
+            recompute_modules=["moe"] if router_input_projection else None,
             cuda_graph_impl="local" if partial_cg else "none",
             cuda_graph_modules=partial_cg_modules if partial_cg else [],
             cuda_graph_warmup_steps=2,
@@ -144,6 +147,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         )
 
     def get_cudagraph_managers(layers):
+        if router_input_projection:
+            return [layer.mlp.router_latent_graph_manager for layer in layers]
         if latent_projection_case:
             return [
                 manager
@@ -283,7 +288,12 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     assert gtp_params, "GTP not active: no GTPShardedParam found"
     params_in_scope = get_latent_params(partial_cg) if latent_projection_case else gtp_params
     assert params_in_scope
-    assert all(is_graphed_chain(param.chain_id) for param in params_in_scope)
+    if router_input_projection:
+        for layer in partial_cg:
+            assert is_graphed_chain(layer.mlp.fc1_latent_proj.weight.chain_id)
+            assert not is_graphed_chain(layer.mlp.fc2_latent_proj.weight.chain_id)
+    else:
+        assert all(is_graphed_chain(param.chain_id) for param in params_in_scope)
     for name, param in partial_cg.named_parameters():
         param.data.copy_(saved_local_weights[name])
     # Production captures after DDP maps every parameter into a main-grad buffer and initializes
@@ -310,8 +320,19 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         create_cudagraphs()
         assert _CudagraphGlobalRecord.cudagraph_created
         managers = get_cudagraph_managers(partial_cg)
-        assert all(len(manager.cudagraph_runners) == 1 for manager in managers)
-        runners = [manager.cudagraph_runners[0] for manager in managers]
+        if router_input_projection:
+            # Whole-MoE rematerialization records a no-grad forward and a grad-enabled replay.
+            for manager in managers:
+                assert [runner.grad_enabled for runner in manager.cudagraph_runners] == [
+                    False,
+                    True,
+                ]
+                original, recompute = manager.cudagraph_runners
+                assert not original.gtp_recompute_forward and recompute.gtp_recompute_forward
+                assert recompute.bwd_graph is not None
+        else:
+            assert all(len(manager.cudagraph_runners) == 1 for manager in managers)
+        runners = [runner for manager in managers for runner in manager.cudagraph_runners]
         assert any(runner.gtp_remat for runner in runners)
 
         replay_grad_norms = []
@@ -400,11 +421,15 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
 
 class TestGTPPartialCGCorrectness:
+
     @pytest.mark.flaky_in_dev
     @pytest.mark.parametrize(
         "partial_cg_modules,opt_in_modules",
         [
             pytest.param(["attn"], [], id="attention"),
+            pytest.param(
+                ["moe_router_latent_proj"], ["moe_latent_proj"], id="router-and-input-projection"
+            ),
             pytest.param(["moe_router"], ["moe_latent_proj"], id="moe-router-latent-projections"),
         ],
     )
