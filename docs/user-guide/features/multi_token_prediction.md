@@ -126,10 +126,13 @@ gradients for MTP parameters. Repeated MTP layers share parameters, not mutable
 residual history. There is no module-level cache of sources across microbatches.
 
 Start training validation without activation offloading or recomputation, then
-enable existing selective recomputation independently. This support does not
-extend full-layer recomputation, CUDA graphs, standalone MTP pipeline placement,
-or the existing activation-offload module allowlist. The broader offloading
-follow-up is developed on a separate branch.
+enable existing selective recomputation independently. For hybrid AttnRes with fixed
+THD packs, `--cuda-graph-impl local --cuda-graph-modules attn` captures the inner
+attention delta. Depth aggregation, residual updates and MoE run eagerly in the trunk
+and MTP. Each microbatch must have the same logical and padded Q/K boundaries and CP
+topology. The graphs support selective `gdn_norm_out` recomputation. Whole KDA
+recomputation and cross-layer top-k sharing require different graph boundaries.
+Full-layer recomputation and standalone MTP pipeline placement remain unsupported.
 
 The K3-specific GPU tests include independent native-Torch output/input/parameter
 gradient comparisons, full-dimension NoPE MLA, and ten optimizer updates with

@@ -124,8 +124,19 @@ def test_train_step_defaults_to_none():
     assert captured["p2p_communicator"] is None and captured["pg_collection"] is None
 
 
-def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
-    """MXFP8 staging must offload state first, then masters, through one API."""
+@pytest.mark.parametrize(
+    "graph_impl,pending,native_finalizer,expected_order",
+    [
+        ("none", False, False, ["prefetch", "finalize", "schedule_end"]),
+        ("local", True, True, ["finalize", "schedule_end", "prefetch"]),
+        ("local", False, True, ["prefetch", "finalize", "schedule_end"]),
+        ("local", True, False, ["prefetch", "finalize", "schedule_end"]),
+    ],
+)
+def test_train_step_drives_chunked_optimizer_state_offload_lifecycle(
+    graph_impl, pending, native_finalizer, expected_order
+):
+    """Keep masters off-device through graph construction and ready for the optimizer."""
     events = []
 
     class FakeOptimizer:
@@ -165,17 +176,24 @@ def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
             remove_forward_pre_hook_handles=[],
         )
     ]
+    def custom_finalize(*args, **kwargs):
+        events.append("finalize")
+
     config = SimpleNamespace(
         sequence_packing_scheduler=None,
-        finalize_model_grads_func=lambda *args, **kwargs: events.append("finalize"),
+        cuda_graph_impl=graph_impl,
+        finalize_model_grads_func=None if native_finalizer else custom_finalize,
     )
 
     def forward_backward(**kwargs):
         events.append("forward_backward")
         config.finalize_model_grads_func()
+        events.append("schedule_end")
         return []
 
     with (
+        mock.patch.object(training_mod, "local_cudagraphs_pending", return_value=pending),
+        mock.patch.object(training_mod, "finalize_model_grads", side_effect=custom_finalize),
         mock.patch.object(training_mod, "get_args", return_value=args),
         mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
         mock.patch.object(training_mod, "get_rerun_state_machine", return_value=_Rerun()),
@@ -200,8 +218,7 @@ def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
         "zero_grad",
         "offload:True",
         "forward_backward",
-        "prefetch",
-        "finalize",
+        *expected_order,
     ]
 
 

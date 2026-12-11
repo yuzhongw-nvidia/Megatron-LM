@@ -902,11 +902,16 @@ class FusedPreKDAFunction(torch.autograd.Function):
         seq_idx_ready_event = None
         if cp_active and cu_seqlens is not None:
             ctx.has_cu_seqlens = True
-            seq_idx_for_backward = _resolve_chunkwise_cp_packed_seq_idx(
-                cu_seqlens, qkv.shape[0], cp_rank
-            )
-            seq_idx_ready_event = torch.cuda.Event()
-            seq_idx_ready_event.record(torch.cuda.current_stream(qkv.device))
+            if torch.cuda.is_current_stream_capturing():
+                # Separate forward and backward graphs cannot exchange an internal
+                # CUDA event. The convolution only needs these ids in backward.
+                seq_idx_for_backward = None
+            else:
+                seq_idx_for_backward = _resolve_chunkwise_cp_packed_seq_idx(
+                    cu_seqlens, qkv.shape[0], cp_rank
+                )
+                seq_idx_ready_event = torch.cuda.Event()
+                seq_idx_ready_event.record(torch.cuda.current_stream(qkv.device))
         ctx.seq_idx_ready_event = seq_idx_ready_event
 
         (
@@ -971,6 +976,12 @@ class FusedPreKDAFunction(torch.autograd.Function):
         if ctx.has_cu_seqlens:
             cu_seqlens = ctx.saved_tensors[saved_idx]
             saved_idx += 1
+            if seq_idx is None:
+                # Materialize on the consumer stream from this microbatch's saved
+                # boundaries. The write and the convolution read replay in order.
+                seq_idx = _resolve_chunkwise_cp_packed_seq_idx(
+                    cu_seqlens, qkv.shape[0], ctx.cp_group.rank()
+                )
         else:
             cu_seqlens = None
         if ctx.has_left_boundary:

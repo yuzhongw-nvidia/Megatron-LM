@@ -15,7 +15,7 @@ import torch
 from torch import Tensor
 
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import FixedAttentionPackedLayout, PackedSeqParams
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention_residual import (
     AttentionResidual,
@@ -182,6 +182,15 @@ class AttnResHybridLayer(MegatronModule):
                     "AttnResHybridLayer: transformer entries do not take "
                     "packed_sequence_cp_metadata (chunkwise-CP Mamba metadata)."
                 )
+            if hasattr(self.inner_layer, "cudagraph_manager"):
+                layout = FixedAttentionPackedLayout.bind(
+                    getattr(self, "_attention_graph_layout", None), packed_seq_params
+                )
+                self._attention_graph_layout = layout
+                inner_kwargs["packed_seq_params"] = layout
+                # The attention delta does not consume the MoE routing inputs.
+                inner_kwargs.pop("input_ids")
+                inner_kwargs.pop("padding_mask")
             output = self.inner_layer(**inner_kwargs)
         else:
             # Non-transformer entries (e.g. MambaLayer) accept only the common

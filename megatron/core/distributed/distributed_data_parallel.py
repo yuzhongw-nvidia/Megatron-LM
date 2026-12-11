@@ -764,7 +764,23 @@ class DistributedDataParallel(_BaseDataParallel):
         communication ops.
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
-            bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+            try:
+                bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+            except AssertionError:
+                # Count repeated uses of a shared parameter, including reentrant checkpoints.
+                # Matching the number of distinct parameters alone does not start a reduction.
+                actual = bucket_group.per_param_grad_ready_counts
+                expected = bucket_group.golden_per_param_grad_ready_counts
+                mismatches = [
+                    (name, actual.get(param, 0), expected.get(param, 0))
+                    for name, param in self.module.named_parameters()
+                    if param in bucket_group.params
+                    and actual.get(param, 0) != expected.get(param, 0)
+                ]
+                logger.error(
+                    "DDP grad-ready count mismatches (name, observed, expected): %s", mismatches
+                )
+                raise
 
     def free_overlap_buffers(self):
         """Free overlap param-gather GPU buffers across all bucket groups."""

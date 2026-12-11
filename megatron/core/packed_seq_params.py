@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Optional, Tuple, Union
 
 import torch
@@ -227,6 +227,86 @@ def _same_tensor_view(a: Optional[Tensor], b: Optional[Tensor]) -> bool:
         # Some nonstandard tensor backends do not expose storage/data pointers.
         return False
     return a_data_ptr != 0 and a_data_ptr == b_data_ptr
+
+
+class FixedAttentionPackedLayout:
+    """Own the packed metadata whose values determine a local attention graph's topology.
+
+    This is a leaf in the graph input tree. Layout tensors keep their original aliases
+    and addresses through forward and backward. Hidden states, RoPE and attention masks
+    remain ordinary graph inputs. Each new microbatch must match the recorded layout.
+    """
+
+    _names = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
+
+    @classmethod
+    def bind(cls, previous, params):
+        if params is None or params.qkv_format != "thd":
+            raise ValueError("Hybrid AttnRes attention graphs require fixed packed THD metadata.")
+        if params.seq_idx is not None and params.total_tokens is None:
+            raise ValueError("Explicit per-token seq_idx cannot be frozen into an attention graph.")
+        tensors = [getattr(params, name) for name in cls._names]
+        stamp = tuple((id(t), t._version) if t is not None else None for t in tensors)
+        # Layers share the per-microbatch carrier. Read each boundary vector from
+        # the device once, including when a producer reuses and updates its storage.
+        cached = getattr(params, "_attention_graph_boundaries", None)
+        if cached is None or cached[0] != stamp or any(
+            t is not old for t, old in zip(tensors, cached[1])
+        ):
+            views, aliases, host = [], [], []
+            for tensor in tensors:
+                if tensor is None:
+                    aliases.append(None)
+                    continue
+                if tensor.ndim != 1 or tensor.numel() < 2:
+                    raise ValueError("Packed attention boundaries must be nonempty vectors.")
+                index = next((i for i, t in enumerate(views) if _same_tensor_view(tensor, t)), None)
+                if index is None:
+                    index = len(views)
+                    views.append(tensor)
+                    host.append(tensor.detach().to(device="cpu", copy=True))
+                aliases.append(index)
+            values = tuple((t.dtype, t.device, tuple(h.tolist())) for t, h in zip(views, host))
+            for _, _, bounds in values:
+                if bounds[0] != 0 or any(a > b for a, b in zip(bounds, bounds[1:])):
+                    raise ValueError("Packed attention boundaries must start at zero and be ordered.")
+            cached = params._attention_graph_boundaries = (stamp, tensors, aliases, host, values)
+        _, _, aliases, host, values = cached
+        key = (
+            values, tuple(aliases), params.max_seqlen_q, params.max_seqlen_kv,
+            params.total_tokens, params.tokens_per_sample, params.pad_between_seqs,
+            params.cp_partition_mode, params.local_cp_size, params.cp_group,
+            params.cp_singleton_group, params.tp_cp_group,
+        )
+        if previous is not None:
+            if key != previous.key:
+                raise ValueError("Packed boundaries or CP topology changed after recording attention.")
+            return previous
+        layout = getattr(params, "_fixed_attention_graph_layout", None)
+        if layout is None or layout.key != key:
+            layout = cls(params, key, aliases, host)
+            params._fixed_attention_graph_layout = layout
+        return layout
+
+    def __init__(self, params, key, aliases, host):
+        self.key = key
+        copies, fields = {}, {}
+        for name, alias in zip(self._names, aliases):
+            if alias is not None and alias not in copies:
+                copies[alias] = getattr(params, name).detach().clone()
+            fields[name] = copies.get(alias)
+        self.params = replace(params, **fields)
+        # Geometry-only caches can outlive a microbatch. Data-dependent top-k
+        # sharing is excluded by TransformerConfig.
+        q, kv, padded_q, padded_kv = aliases
+        q, kv = padded_q if padded_q is not None else q, padded_kv if padded_kv is not None else kv
+        if q is None or kv is None:
+            raise ValueError("Packed self-attention requires query and key boundaries.")
+        self.params._fixed_attention_host_boundaries = (host[q], host[kv])
+        self.params._fixed_kda_cp_contexts = {}
+        for side, i in (("q", q), ("kv", kv)):
+            compact = host[i].unique_consecutive().tolist()
+            setattr(self.params, f"thd_cp_host_cu_seqlens_{side}", compact)
 
 
 def _append_dummy_seq(cu_seqlens: Optional[Tensor], dummy_end: int) -> Optional[Tensor]:

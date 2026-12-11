@@ -696,7 +696,13 @@ class AbsorbedMLASelfAttention(Attention):
         # QKV up projection and RoPE apply
         # =========================================
 
-        def qkv_up_proj_and_rope_apply(q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb):
+        # K absorption and V expansion can share one leaf. Passing K across the checkpoint
+        # boundary lets autograd combine their gradients before notifying DDP.
+        k_up_weight, _ = self._get_kv_up_weights()
+
+        def qkv_up_proj_and_rope_apply(
+            q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb, k_up_weight
+        ):
             """
             Apply the up projection and RoPE to the query and key.
             When sequence packing enabled, the input tensors adopt a packed shape of [t, ...];
@@ -719,8 +725,6 @@ class AbsorbedMLASelfAttention(Attention):
 
             # [num_tokens, kv_lora_rank] -> [num_tokens, 1, kv_lora_rank]
             kv_compressed = torch.unsqueeze(kv_compressed, -2)
-
-            k_up_weight, _ = self._get_kv_up_weights()
 
             if not self.use_rope:
                 q_absorbed = torch.einsum("...nd,ndk->...nk", q, k_up_weight)
@@ -838,17 +842,21 @@ class AbsorbedMLASelfAttention(Attention):
             # CheckpointWithoutOutput records the forward recipe/amax state and replays
             # under the recorded fp8_autocast, and the only quantized op inside
             # qkv_up_proj_and_rope_apply is the Q up projection. The absorption einsum
-            # reads the K up-projection weight directly, which is a persistent parameter
-            # and therefore identical between the forward pass and the replay.
+            # uses the same K weight view for forward and replay.
             quantization = self.config.fp8 or self.config.fp4
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
             q_absorbed, kv_compressed = self.qkv_up_checkpoint.checkpoint(
-                qkv_up_proj_and_rope_apply, q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
+                qkv_up_proj_and_rope_apply,
+                q_compressed,
+                kv_compressed,
+                k_pos_emb,
+                rotary_pos_emb,
+                k_up_weight,
             )
         else:
             assert not self.cache_mla_latents, "cache_mla_latents is not supported for AbsorbedMLA"
             q_absorbed, kv_compressed = qkv_up_proj_and_rope_apply(
-                q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
+                q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb, k_up_weight
             )
 
         return q_absorbed, kv_compressed, q_compressed

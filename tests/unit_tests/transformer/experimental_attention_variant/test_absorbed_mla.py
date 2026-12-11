@@ -825,7 +825,16 @@ def test_quantized_up_proj_recompute_parity(
             output, _ = model(
                 hidden_states, attention_mask=None, packed_seq_params=packed_seq_params
             )
-        output.backward(grads)
+        # Overlapped DDP must see one ready notification even when K and V share a weight.
+        weight = (
+            model.linear_kv_up_proj.weight
+            if combined_kv_up_projection
+            else model.linear_k_up_proj.weight
+        )
+        notifications = []
+        with weight.register_post_accumulate_grad_hook(lambda _: notifications.append(None)):
+            output.backward(grads)
+        assert len(notifications) == 1
         return output, {name: param.grad for name, param in model.named_parameters()}
 
     # NVFP4 draws randomness in the backward (stochastic rounding), so the two runs have

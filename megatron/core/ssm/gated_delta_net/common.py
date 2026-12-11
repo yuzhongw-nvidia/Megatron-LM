@@ -662,15 +662,17 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         name,
         cp_size: int = 1,
         strict_runtime_validation: bool = True,
+        host_boundaries: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding."""
+        """Resolve packed boundaries and validate from a fixed host copy when available."""
         if cu_seqlens_padded is not None:
             cu_seqlens = cu_seqlens_padded
         else:
             cu_seqlens = cu_seqlens_actual
 
         if strict_runtime_validation:
-            total_cu = cu_seqlens[-1].cpu().item()
+            checked = cu_seqlens if host_boundaries is None else host_boundaries
+            total_cu = checked[-1].item()
             if total_cu != total_seq_len:
                 raise ValueError(
                     f"GDN: {name}[-1]={total_cu} does not match "
@@ -678,7 +680,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     f"({cu_seqlens_padded=}, {cu_seqlens_actual=})."
                 )
 
-            seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            seq_lengths = checked[1:] - checked[:-1]
             if (seq_lengths % cp_size != 0).any():
                 raise ValueError(
                     "All per-sequence lengths in cu_seqlens must be divisible by "

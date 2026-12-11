@@ -576,11 +576,13 @@ class KimiDeltaAttention(_GDNBase):
                     "Packed KDA requires causal_conv1d and deterministic_mode=False. "
                     "The convolution fallback does not support sequence boundaries."
                 )
+            host_boundaries = getattr(packed_seq_params, "_fixed_attention_host_boundaries", None)
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len_global,
                 "cu_seqlens_q",
+                host_boundaries=host_boundaries[0] if host_boundaries is not None else None,
                 cp_size=cp_size_runtime,
                 strict_runtime_validation=strict_runtime_validation,
             )
@@ -589,11 +591,14 @@ class KimiDeltaAttention(_GDNBase):
                 packed_seq_params.cu_seqlens_kv,
                 seq_len_global,
                 "cu_seqlens_kv",
+                host_boundaries=host_boundaries[1] if host_boundaries is not None else None,
                 cp_size=cp_size_runtime,
                 strict_runtime_validation=strict_runtime_validation,
             )
             if strict_runtime_validation:
-                self._validate_packed_cu_seqlens(cu_seqlens_q, cu_seqlens_kv)
+                self._validate_packed_cu_seqlens(
+                    *(host_boundaries if host_boundaries is not None else (cu_seqlens_q, cu_seqlens_kv))
+                )
         else:
             cu_seqlens_q = None
 
@@ -628,11 +633,20 @@ class KimiDeltaAttention(_GDNBase):
                         self._chunkwise_cp_context_cache[cache_key] = cached
                 cu_seqlens_q, chunkwise_cp_context = cached
             else:
-                chunkwise_cp_context = build_cp_context(
-                    cu_seqlens=cu_seqlens_q,
-                    group=cp_group_chunkwise,
-                    conv1d_kernel_size=self.conv_kernel_dim,
-                )
+                contexts = getattr(packed_seq_params, "_fixed_kda_cp_contexts", None)
+                key = (cp_group_chunkwise, self.conv_kernel_dim)
+                if contexts is None or key not in contexts:
+                    chunkwise_cp_context = build_cp_context(
+                        cu_seqlens=cu_seqlens_q,
+                        group=cp_group_chunkwise,
+                        conv1d_kernel_size=self.conv_kernel_dim,
+                    )
+                    if contexts is not None:
+                        # The first eager forward prepares GPU and CPU CP boundaries.
+                        # The graph holds both through the recurrence and its adjoint.
+                        contexts[key] = chunkwise_cp_context
+                else:
+                    chunkwise_cp_context = contexts[key]
         else:
             chunkwise_cp_context = None
 

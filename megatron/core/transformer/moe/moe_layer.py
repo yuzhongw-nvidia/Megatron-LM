@@ -290,11 +290,12 @@ class MoELayer(BaseMoELayer):
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
         )
-        # If using mcore cudagraphs, recompute is handled by transformer_layer.MoETransformerLayer
+        # Hybrid AttnRes calls the eager MoE branch directly under attention-only
+        # capture. That branch still owns its whole-MoE checkpoint.
         self.moe_layer_recompute = (
             config.recompute_granularity == 'selective'
             and "moe" in config.recompute_modules
-            and config.cuda_graph_impl != 'local'
+            and (config.cuda_graph_impl != 'local' or config.enable_attention_residuals)
         )
         self.shared_experts_recompute = (
             config.recompute_granularity == 'selective'

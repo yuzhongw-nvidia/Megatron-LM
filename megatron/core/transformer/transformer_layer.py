@@ -29,7 +29,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import FixedAttentionPackedLayout, PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.attention_residual import (
     AttentionResidual,
@@ -1261,6 +1261,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             raise NotImplementedError("Attention residuals do not support inference yet.")
 
         if has_attention:
+            packed = kwargs.get("packed_seq_params")
+            if isinstance(packed, FixedAttentionPackedLayout):
+                kwargs["packed_seq_params"] = packed.params
             output_with_bias, norm_manager, norm_input = (
                 self._forward_self_attention_output_with_bias(
                     hidden_states,

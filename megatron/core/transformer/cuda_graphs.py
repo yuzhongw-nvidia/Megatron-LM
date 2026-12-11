@@ -29,7 +29,11 @@ from megatron.core.num_microbatches_calculator import (
     get_global_batch_size_upper_bound,
     get_num_microbatches,
 )
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
+from megatron.core.packed_seq_params import (
+    FixedAttentionPackedLayout,
+    PackedSeqParams,
+    resolve_thd_tail_padding_policy,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
@@ -430,6 +434,7 @@ def _check_supported_type(meta):
         dataclass,
         StaticInferenceContext,
         DynamicInferenceContext,
+        FixedAttentionPackedLayout,
         ArgMetadata,
     }
     assert meta.type in _SUPPORTED_TYPES or is_dataclass(
@@ -828,6 +833,13 @@ class _CudagraphGlobalRecord:
         return capture_stats
 
 
+def local_cudagraphs_pending() -> bool:
+    """Return whether the current schedule has recorded local graphs still to be built."""
+    return not _CudagraphGlobalRecord.cudagraph_created and bool(
+        _CudagraphGlobalRecord.cudagraph_record
+    )
+
+
 def create_cudagraphs():
     """Should be called at the end of each schedule function,
     (e.g. forward_backward_pipelining_with_interleaving) in
@@ -1026,7 +1038,15 @@ class _CudagraphReplayNode(torch.autograd.Function):
             torch.cuda.current_stream().wait_event(runner.fwd_completion_event)
         else:
             runner.fwd_graph.replay()
-        return runner.fwd_graph_output_surface
+        # Each replay needs its own autograd Tensor so tensor hooks attach to this
+        # backward node. The captured CUDA graph still writes to the same storage.
+        outputs = []
+        for output in runner.fwd_graph_output_surface:
+            alias = output.detach()
+            if hasattr(output, "can_skip_replay_copy"):
+                alias.can_skip_replay_copy = output.can_skip_replay_copy
+            outputs.append(alias)
+        return tuple(outputs)
 
     @staticmethod
     def backward(ctx, *grads):

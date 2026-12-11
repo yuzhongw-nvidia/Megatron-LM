@@ -2476,7 +2476,22 @@ class TransformerConfig(ModelParallelConfig):
                 "interleaved VPP together with account_for_embedding/loss_in_pipeline_split"
             )
         if self.cuda_graph_impl != "none":
-            unsupported.append(f"cuda_graph_impl={self.cuda_graph_impl!r}")
+            scopes, legacy, full = normalize_cuda_graph_modules(self.cuda_graph_modules)
+            if not (
+                self.is_hybrid_model
+                and self.cuda_graph_impl == "local"
+                and scopes == [CudaGraphModule.attn]
+                and not legacy
+                and not full
+                and self.cuda_graph_scope is None
+            ):
+                unsupported.append(
+                    f"cuda_graph_impl={self.cuda_graph_impl!r} (requires hybrid local attn)"
+                )
+            elif "gdn" in (self.recompute_modules or []):
+                unsupported.append("whole KDA recompute inside an attention graph (use gdn_norm_out)")
+            elif self.dsa_indexer_topk_freq > 1:
+                unsupported.append("sharing top-k indices across attention graphs")
         if self.recompute_granularity == "full":
             unsupported.append("recompute_granularity='full'")
         if self.overlap_moe_expert_parallel_comm:

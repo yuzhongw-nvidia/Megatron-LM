@@ -78,7 +78,11 @@ does not block the host at the forward boundary.
 Every `ChainedOptimizer` recursively shares one copy-stream pair and one two-slot staging pool
 across its LayerWise and sibling `DistributedOptimizer` managers, including ordinary Adam
 dense/expert chains. LayerWise starts its single managed child's first state chunk during gradient
-finalization, then pipelines that child's later chunks with optimizer compute. A host synchronization is used only for synchronous
+finalization, then pipelines that child's later chunks with optimizer compute. When a training
+schedule builds local CUDA graphs after native gradient finalization, the training loop keeps
+selected masters and state on CPU through graph warmup and capture. It starts the same H2D
+prefetch when the schedule returns. Replay iterations overlap prefetch with gradient finalization.
+A host synchronization is used only for synchronous
 distributed-checkpoint access and one-time lazy state initialization.
 
 Selected master bindings and supported full-size state bindings become CPU tensors as soon as their

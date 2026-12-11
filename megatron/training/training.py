@@ -122,7 +122,7 @@ from megatron.core.rerun_state_machine import (
     get_rerun_state_machine,
 )
 from megatron.core.tensor_parallel.gtp_parallel_layout import get_batch_parallel_size
-from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
+from megatron.core.transformer.cuda_graphs import TECudaGraphHelper, local_cudagraphs_pending
 from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
 from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
     DSAIndexerLossLoggingHelper,
@@ -4819,7 +4819,17 @@ def train_step(
                 base_finalize_model_grads_func = finalize_model_grads_func or finalize_model_grads
 
             def finalize_model_grads_with_state_reload(*fmg_args, **fmg_kwargs):
-                optimizer.prefetch_optimizer_state_for_gradient_finalization()
+                # The native finalizer reduces model gradients without reading optimizer masters.
+                # Local graph construction follows it and needs the offloaded memory for warmup.
+                if (
+                    base_finalize_model_grads_func is finalize_model_grads
+                    and getattr(config, 'cuda_graph_impl', None) == 'local'
+                    and local_cudagraphs_pending()
+                ):
+                    finalize_model_grads_with_state_reload._prefetch_after_capture = True
+                    print_rank_0("Deferring optimizer H2D prefetch until local CUDA graphs are built.")
+                else:
+                    optimizer.prefetch_optimizer_state_for_gradient_finalization()
                 return base_finalize_model_grads_func(*fmg_args, **fmg_kwargs)
 
             setattr(
@@ -5012,6 +5022,10 @@ def train_step(
                 iteration=iteration,
                 pg_collection=metric_pg_collection,
             )
+        # Keep the flag scoped to this schedule invocation, including reruns and optimizer rebinds.
+        reload_hook = config.finalize_model_grads_func if chunked_optimizer_state_offload else None
+        if reload_hook is not None:
+            reload_hook._prefetch_after_capture = False
         with grad_context, tensor_metric_context, _fb_cm:
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
@@ -5027,6 +5041,8 @@ def train_step(
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        if reload_hook is not None and reload_hook._prefetch_after_capture:
+            optimizer.prefetch_optimizer_state_for_gradient_finalization()
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()
