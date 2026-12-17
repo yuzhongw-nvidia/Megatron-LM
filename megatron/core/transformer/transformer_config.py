@@ -1506,17 +1506,21 @@ class TransformerConfig(ModelParallelConfig):
     fused op (use_transformer_engine_op_fuser). Defaults to False."""
 
     moe_dispatch_fwd_dtype: Literal['bf16', 'mxfp8'] = 'bf16'
-    """Wire dtype of the MoE dispatch forward payload ('ncclep' flex dispatcher only). With
-    'mxfp8', TransformerEngine quantizes the payload before the all-to-all and the receive
-    buffer comes back as a per-expert MXFP8 GroupedTensor that the grouped GEMM consumes
-    directly. Requires moe_grouped_gemm and use_transformer_engine_op_fuser. Defaults to
-    'bf16' (no quantization on the wire)."""
+    """Wire dtype of the MoE dispatch forward payload ('ncclep' flex dispatcher, or the 'te'
+    megakernel backend). With 'mxfp8', TransformerEngine quantizes the payload before the
+    all-to-all and the receive buffer comes back as a per-expert MXFP8 GroupedTensor that the
+    grouped GEMM consumes directly. Requires moe_grouped_gemm and use_transformer_engine_op_fuser
+    (ncclep), or MXFP8 compute and a (latent) hidden size multiple of 512 (te). Defaults to 'bf16'
+    (no quantization on the wire). With the te backend under MXFP8 compute, 'bf16' sends BF16
+    rows that TE FusedMoE quantizes at the receiver, which needs
+    moe_expert_rank_capacity_factor."""
 
     moe_combine_bwd_dtype: Literal['bf16', 'mxfp8'] = 'bf16'
-    """Wire dtype of the MoE combine backward gradient ('ncclep' flex dispatcher only). With
-    'mxfp8', TransformerEngine quantizes the gradient before the all-to-all and the
-    expert-output gradient comes back as a per-expert MXFP8 GroupedTensor that the grouped
-    GEMM backward consumes directly. Same requirements as moe_dispatch_fwd_dtype. Defaults to
+    """Wire dtype of the MoE combine backward gradient ('ncclep' flex dispatcher, or the 'te'
+    megakernel backend). With 'mxfp8', TransformerEngine quantizes the gradient before the
+    all-to-all and the expert-output gradient comes back as a per-expert MXFP8 GroupedTensor that
+    the grouped GEMM backward consumes directly. Same requirements as moe_dispatch_fwd_dtype, and
+    with the te backend the same 'bf16' behavior for the backward dY dispatch. Defaults to
     'bf16' (no quantization on the wire)."""
 
     moe_mlp_glu_interleave_size: Optional[int] = None
@@ -2101,7 +2105,7 @@ class TransformerConfig(ModelParallelConfig):
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
-             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "gdp_qkv",
+             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op", "gdp_qkv",
              "shortcut_post_norm".
     "attn_norm": offload the input of the normalization in the attention part.
     "qkv_linear": offload the input of the qkv linear part.
@@ -2117,6 +2121,7 @@ class TransformerConfig(ModelParallelConfig):
         path: a fused instance offloads the block input, an unfused instance offloads the fc1
         and activation inputs. So either spelling covers a model that mixes fused (quantized)
         and unfused (e.g. bf16 MTP) experts.
+    "fused_moe_op": offload saved routed expert activations of the TE fused MoE operation.
     "gdp_qkv": offload the input of the causal conv and QKV preparation in the
                GatedDeltaProduct mixer.
     "shortcut_post_norm": offload the input of the shortcut output normalization.
@@ -2546,6 +2551,90 @@ class TransformerConfig(ModelParallelConfig):
                 "enable_attention_residuals is not yet supported with: " + "; ".join(unsupported)
             )
 
+    def _validate_te_fused_moe_op(self) -> None:
+        """Validate configuration for the Transformer Engine MoE EP overlap backend."""
+        from megatron.core.activations import situlu
+
+        if not self.num_moe_experts or not self.moe_grouped_gemm:
+            raise ValueError("The TE MoE backend requires grouped MoE experts")
+        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
+            raise ValueError("The TE MoE backend requires TP=1 and expert TP=1")
+        if self.expert_model_parallel_size < 2:
+            raise ValueError("The TE MoE backend requires EP>=2")
+        if not self.bf16 or self.fp16 or self.fp4 or self.fp4_param:
+            raise ValueError("The TE MoE backend supports BF16 and MXFP8 only")
+        if self.fp8 and self.fp8_recipe != Fp8Recipe.mxfp8:
+            raise ValueError("The TE MoE backend supports only the MXFP8 recipe")
+        if self.fp8_param and not self.fp8:
+            raise ValueError("The TE MoE backend requires MXFP8 compute with FP8 parameters")
+        if self.params_dtype != torch.bfloat16:
+            raise ValueError("The TE MoE backend requires params_dtype=torch.bfloat16")
+        if not self.gated_linear_unit or not (
+            self.activation_func is F.silu or self.activation_func is situlu
+        ):
+            raise ValueError("The TE MoE backend requires SwiGLU or SiTU-GLU")
+        if (
+            self.glu_linear_offset != 0
+            or self.activation_func_tanh_clamp_scale is not None
+            or getattr(self, "activation_func_clamp_value", None) is not None
+        ):
+            raise ValueError("The TE MoE backend does not support modified GLUs")
+        unsupported = (
+            "add_bias_linear",
+            "moe_apply_probs_on_input",
+            "delay_wgrad_compute",
+            "overlap_dispatch_backward_with_experts_wgrad",
+            "overlap_moe_expert_parallel_comm",
+            "moe_shared_expert_overlap",
+            "moe_ncclep_zero_copy",
+            "moe_pad_expert_input_to_capacity",
+            "moe_router_padding_for_quantization",
+            "moe_virtual_expert_load_balance",
+            "moe_shortcut_connection",
+            "cpu_offloading",
+        )
+        for name in unsupported:
+            if getattr(self, name, False):
+                raise ValueError(f"The TE MoE backend does not support {name}")
+        ep_hidden = self.moe_latent_size or self.hidden_size
+        if ep_hidden % 256:
+            raise ValueError("The TE MoE backend requires the (latent) hidden size % 256 == 0")
+        if getattr(self, "gtp_weight_remat_size", 1) != 1 or getattr(
+            self, "expert_gtp_weight_remat_size", 1
+        ) != 1:
+            raise ValueError("The TE MoE backend does not support GTP weight rematerialization")
+        if self.transformer_impl != "transformer_engine":
+            raise ValueError("The TE MoE backend requires transformer_impl='transformer_engine'")
+        if self.moe_router_dtype == "fp64":
+            raise ValueError("The TE MoE backend requires FP32 router probabilities")
+        if (
+            getattr(self, "cuda_graph_impl", "none") != "none"
+            or getattr(self, "enable_cuda_graph", False)
+            or getattr(self, "external_cuda_graph", False)
+        ) and self.moe_expert_rank_capacity_factor is None:
+            raise ValueError(
+                "The TE MoE backend requires fixed receive capacity for CUDA graphs; "
+                "set moe_expert_rank_capacity_factor"
+            )
+        if self.moe_expert_rank_capacity_factor is not None and (
+            not math.isfinite(self.moe_expert_rank_capacity_factor)
+            or self.moe_expert_rank_capacity_factor <= 0
+        ):
+            raise ValueError("The TE MoE backend requires a positive finite rank capacity factor")
+        if self.moe_dispatch_fwd_dtype == "mxfp8" or self.moe_combine_bwd_dtype == "mxfp8":
+            if not self.fp8 or ep_hidden % 512:
+                raise ValueError(
+                    "TE MXFP8 communication requires MXFP8 compute and (latent) hidden % 512 == 0"
+                )
+        options = self.moe_megakernel_backend_config
+        if options is not None:
+            if not isinstance(options, dict) or options.keys() - {"max_tokens_per_rank"}:
+                raise ValueError("TE backend options support only max_tokens_per_rank")
+            if "max_tokens_per_rank" in options:
+                bound = options["max_tokens_per_rank"]
+                if not isinstance(bound, int) or isinstance(bound, bool) or bound <= 0:
+                    raise ValueError("TE max_tokens_per_rank must be a positive integer")
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
@@ -2660,7 +2749,9 @@ class TransformerConfig(ModelParallelConfig):
                 else "none"
             )
 
-        if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
+        if (
+            self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te"
+        ) and self.moe_grouped_gemm:
             self.moe_use_grouped_tensor = True
 
         if self.moe_use_grouped_tensor and not self.moe_grouped_gemm:
@@ -2837,7 +2928,9 @@ class TransformerConfig(ModelParallelConfig):
                 self.experimental_attention_variant
             )
 
-        if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
+        if (
+            self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te"
+        ) and self.moe_grouped_gemm:
             self.moe_use_grouped_tensor = True
 
         if self.moe_use_grouped_tensor and not self.moe_grouped_gemm:
@@ -3723,7 +3816,10 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_token_dispatcher_type='flex'."
                 )
 
-        if self.moe_dispatch_fwd_dtype != 'bf16' or self.moe_combine_bwd_dtype != 'bf16':
+        # The TE backend configures and validates its own EP transport in _validate_te_fused_moe_op.
+        if self.moe_megakernel_backend != "te" and (
+            self.moe_dispatch_fwd_dtype != 'bf16' or self.moe_combine_bwd_dtype != 'bf16'
+        ):
             if (
                 self.moe_token_dispatcher_type != "flex"
                 or self.moe_flex_dispatcher_backend != "ncclep"
@@ -3917,11 +4013,13 @@ class TransformerConfig(ModelParallelConfig):
             self.moe_router_load_balancing_type = "quantile_balancing"
             self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
-        if self.moe_megakernel_backend not in (None, "mok"):
+        if self.moe_megakernel_backend not in (None, "mok", "te"):
             raise ValueError(
-                "moe_megakernel_backend must be None or 'mok', got "
+                "moe_megakernel_backend must be None, 'mok', or 'te', got "
                 f"{self.moe_megakernel_backend!r}"
             )
+        if self.moe_megakernel_backend == "te":
+            self._validate_te_fused_moe_op()
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
             raise ValueError(
                 "moe_megakernel_backend_config requires moe_megakernel_backend to be set"
@@ -4076,7 +4174,14 @@ class TransformerConfig(ModelParallelConfig):
                 and self.moe_expert_capacity_factor >= 0
             ):
                 raise ValueError("quantile_balancing does not support per-expert token dropping.")
-            if self.moe_expert_rank_capacity_factor is not None and not self.moe_paged_stash:
+            # The TE MoE backend accepts a fixed receive capacity without paged stashing.
+            # Its NCCL EP context is non-dropping (overflow traps), so this is safe when
+            # routing cannot exceed the capacity (e.g. forced load balancing).
+            if (
+                self.moe_expert_rank_capacity_factor is not None
+                and not self.moe_paged_stash
+                and self.moe_megakernel_backend != "te"
+            ):
                 raise ValueError(
                     "quantile_balancing with expert-rank capacity requires moe_paged_stash "
                     "so an over-budget attempt can be retried without token dropping."
@@ -4516,6 +4621,7 @@ class TransformerConfig(ModelParallelConfig):
                 "attn_proj",
                 "expert_fc1",
                 "fused_group_mlp",
+                "fused_moe_op",
                 "moe_act",
                 "attn_norm",
                 "mlp_norm",
@@ -4528,6 +4634,16 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            if "fused_moe_op" in self.offload_modules:
+                if self.moe_megakernel_backend != "te":
+                    raise ValueError(
+                        "fused_moe_op offloading requires moe_megakernel_backend='te'."
+                    )
+                conflicts = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(self.offload_modules)
+                if conflicts:
+                    raise ValueError(
+                        f"fused_moe_op cannot be combined with {sorted(conflicts)} in offload_modules."
+                    )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
@@ -4546,9 +4662,12 @@ class TransformerConfig(ModelParallelConfig):
                     "nothing for the gdp_qkv offload group to keep on the host."
                 )
             if self.recompute_granularity == "selective" and "moe" in self.recompute_modules:
-                offload_inside_moe = {"moe_act", "expert_fc1", "fused_group_mlp"} & set(
-                    self.offload_modules
-                )
+                offload_inside_moe = {
+                    "moe_act",
+                    "expert_fc1",
+                    "fused_group_mlp",
+                    "fused_moe_op",
+                } & set(self.offload_modules)
                 assert not offload_inside_moe, (
                     f"Cannot offload {offload_inside_moe} while recomputing the entire MoE layer. "
                     f"'moe' in recompute_modules wraps the full MoE forward in a checkpoint, "
@@ -4602,13 +4721,16 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
                 "there is no need to use paged stashing without it."
             )
-            moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
-                self.offload_modules
-            )
+            moe_offload_conflict = {
+                "expert_fc1",
+                "moe_act",
+                "fused_group_mlp",
+                "fused_moe_op",
+            } & set(self.offload_modules)
             if moe_offload_conflict:
                 raise ValueError(
                     "When moe_paged_stash is enabled, offload_modules must not include "
-                    f"expert_fc1, moe_act, or fused_group_mlp "
+                    f"expert_fc1, moe_act, fused_group_mlp, or fused_moe_op "
                     f"(paged stash covers those activations). "
                     f"Remove: {moe_offload_conflict}"
                 )
@@ -5986,12 +6108,17 @@ class TransformerConfig(ModelParallelConfig):
             if self.fine_grained_activation_offloading:
                 offload_modules = set(self.offload_modules or [])
                 if self.cuda_graph_impl == "local":
-                    local_supported_offload_modules = {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    local_supported_offload_modules = {
+                        "expert_fc1",
+                        "moe_act",
+                        "fused_group_mlp",
+                        "fused_moe_op",
+                    }
                     unsupported_offload_modules = offload_modules - local_supported_offload_modules
                     assert not unsupported_offload_modules, (
                         "fine-grained activation offloading with cuda_graph_impl='local' "
-                        "only supports offload_modules 'expert_fc1', 'moe_act', and "
-                        "'fused_group_mlp'. "
+                        "only supports offload_modules 'expert_fc1', 'moe_act', "
+                        "'fused_group_mlp', and 'fused_moe_op'. "
                         f"Unsupported offload_modules: {sorted(unsupported_offload_modules)}."
                     )
                     assert self.cuda_graph_modules, (
@@ -6001,7 +6128,8 @@ class TransformerConfig(ModelParallelConfig):
                 local_partial_moe_offload = (
                     self.cuda_graph_impl == "local"
                     and bool(offload_modules)
-                    and offload_modules <= {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    and offload_modules
+                    <= {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"}
                     and CudaGraphModule.moe not in self.cuda_graph_modules
                 )
                 assert (
@@ -6011,7 +6139,7 @@ class TransformerConfig(ModelParallelConfig):
                     "fine-grained activation offloading is only supported with "
                     "transformer_engine CUDA graph implementation or local CUDA graph "
                     "implementation with partial MoE offload. Local partial CUDA graphs "
-                    "are supported only for expert_fc1, moe_act, or fused_group_mlp "
+                    "are supported only for expert_fc1, moe_act, fused_group_mlp, or fused_moe_op "
                     "offload when the full MoE module is not captured."
                 )
                 assert (
