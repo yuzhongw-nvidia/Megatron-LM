@@ -165,6 +165,13 @@ def initialize_megatron(
             skip_model_parallel_init=skip_model_parallel_init,
         )
 
+        if os.environ.get("MCORE_KPOOL_VERIFY") == "1":
+            from megatron.core.transformer.experimental_attention_variant.optimized_dsa.ops.kpool_probe import (
+                verify_device,
+            )
+
+            verify_device()
+
         # Single-rank log helpers write on rank 0 by default. Non-colocated MIMO puts the
         # vision encoder on rank 0 and the language model at --mimo-llm-offset, so that
         # alone would describe only the encoder; add the first LLM rank.
