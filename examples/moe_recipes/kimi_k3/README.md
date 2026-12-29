@@ -62,10 +62,10 @@ split expert weights (`moe_single_grouped_weight: false`), and Muon optimizer.
 | Recipe | System & topology | GPUs | TP/PP/EP/CP | MoE activation | Median step | Median TFLOP/s/GPU | vs. baseline | Peak alloc / dev mem |
 |---|---|---:|---|---|---:|---:|---|---:|
 | [GB200 EP64](../kimi_k3_proxy_9layer/gb200/mxfp8_THD64K_64GPU_TP1PP1EP64CP8_muon_ep_overlap.yaml) | GB200 NVL72 (16N×4, 1 NVL72) | 64 | 1/1/64/8 | Recompute | **20.4103 s** | **787.3** | **−11.81%** *(vs. GB200 MoK 23.1428 s)* | 95.9 / 115.4 GiB |
-| [GB200 EP128](../kimi_k3_proxy_9layer/gb200/mxfp8_THD64K_128GPU_TP1PP1EP128CP8_muon_ep_overlap.yaml) | GB200 NVL72 (32N×4, 2× NVL72) | 128 | 1/1/128/8 | Recompute | **11.2666 s** | **701.7** | **−15.75%** *(vs. `ncclep`+op fuser 13.3735 s)* | 82.7 / 111.7 GiB |
-| [GB200 EP128 + offload](../kimi_k3_proxy_9layer/gb200/mxfp8_THD64K_128GPU_TP1PP1EP128CP8_muon_ep_overlap_offload.yaml) | GB200 NVL72 (32N×4, 2× NVL72) | 128 | 1/1/128/8 | `fused_moe_op` offload | **10.8250 s** | **716.2** | **−19.06%** *(vs. `ncclep`+op fuser 13.3735 s)* | 88.8 / 132.4 GiB |
+| [GB200 EP128](../kimi_k3_proxy_9layer/gb200/mxfp8_THD64K_128GPU_TP1PP1EP128CP8_muon_ep_overlap.yaml) | GB200 NVL72 (32N×4, 2× NVL72) | 128 | 1/1/128/8 | Recompute | **10.9638 s** | **720.2** | **−18.02%** *(vs. `ncclep`+op fuser 13.3735 s)* | 82.7 / 111.6 GiB |
+| [GB200 EP128 + offload](../kimi_k3_proxy_9layer/gb200/mxfp8_THD64K_128GPU_TP1PP1EP128CP8_muon_ep_overlap_offload.yaml) | GB200 NVL72 (32N×4, 2× NVL72) | 128 | 1/1/128/8 | `fused_moe_op` offload | **10.6467 s** | **738.4** | **−20.39%** *(vs. `ncclep`+op fuser 13.3735 s)* | 88.8 / 132.2 GiB |
 | [B200 EP64](../kimi_k3_proxy_9layer/b200/mxfp8_THD64K_64GPU_TP1PP1EP64CP8_muon_ep_overlap.yaml) | B200 HGX (8N×8, 400G IB) | 64 | 1/1/64/8 | Recompute | **32.1416 s** | **498.8** | **−8.18%** *(vs. `ncclep`+op fuser 35.0060 s)* | 95.9 / 119.5 GiB |
-| [B200 EP32+PP2](../kimi_k3_proxy_9layer/b200/mxfp8_THD64K_64GPU_TP1PP2EP32CP8_muon_ep_overlap.yaml) | B200 HGX (8N×8, 1-pod 400G IB) | 64 | 1/2/32/8 | Recompute | **28.5013–28.6328 s** | **548.9–551.1** | **−18.21% to −18.58%** *(vs. EP64 baseline)* | S0 76.4–80.1 / S1 67.8 GiB |
+| [B200 EP32+PP2](../kimi_k3_proxy_9layer/b200/mxfp8_THD64K_64GPU_TP1PP2EP32CP8_muon_ep_overlap.yaml) | B200 HGX (8N×8, 1-pod 400G IB) | 64 | 1/2/32/8 | Recompute | **28.2905 s** | **555.2** | **−19.18%** *(vs. EP64 baseline)* | S0 76.4 / S1 67.8 GiB |
 
 - GB200 medians cover unprofiled steps 4–20; B200 medians cover unprofiled steps
   4–12. All runs converge to matching `lm loss` and `mtp_1 loss` with
@@ -77,14 +77,15 @@ split expert weights (`moe_single_grouped_weight: false`), and Muon optimizer.
 - On GB200 NVL72, single-domain EP64 keeps `TE_MOE_SE_OVERLAP=serial` to avoid
   SM contention with fast NVLink combine; cross-domain EP128 spans two 16-node
   NVL72 domains (`--segment=16`, auto-detected `LSA=64`, `rdma_team_size=2`)
-  with `NVTE_EP_OVERLAP_COMBINE_CHUNK_COLS=1792`. Removing `moe` from
-  `recompute_modules` and adding `fused_moe_op` to `offload_modules` leverages
-  NVLink-C2C to eliminate MoE recomputation for an additional 3.92% speedup at
-  +6.15 GiB peak allocated memory.
+  with `NVTE_EP_OVERLAP_COMBINE_CHUNK_COLS=2048` (2-pass `2048+1536` remainder
+  chunk). Removing `moe` from `recompute_modules` and adding `fused_moe_op` to
+  `offload_modules` leverages NVLink-C2C to eliminate MoE recomputation,
+  reaching **10.6467 s (738.4 TFLOP/s/GPU, −20.39% vs. baseline)** at +6.15 GiB
+  peak allocated memory.
 - **Container & CPython 3.12 datastack cache**: Build the NGC 26.11 image for
   either ARM64 (GB200) or x86_64 (B200) using
-  [`Dockerfile.ep_overlap`](Dockerfile.ep_overlap) (`TransformerEngine@1e70b9c6`,
-  `cudnn-frontend@9a5b94f37`, `nccl-extensions@9199e0c`). The image also builds
+  [`Dockerfile.ep_overlap`](Dockerfile.ep_overlap) (`TransformerEngine@b0aec825`,
+  official `NVIDIA/cudnn-frontend@5d416329c`, `nccl-extensions@c6f083e`). The image also builds
   `/opt/lib/libpychunk.so` from [`tools/pychunk.c`](tools/pychunk.c), a
   caller-filtered 2-slot TLS hysteresis cache for CPython 3.12's 16 KB
   datastack chunks (`mmap`/`munmap` from `python`/`libpython` only) that avoids
