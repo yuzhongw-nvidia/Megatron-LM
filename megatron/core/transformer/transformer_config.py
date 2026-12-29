@@ -3998,10 +3998,15 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                     "the megakernel never runs the native dispatch path"
                 )
-            if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+            # MOK reads fused weights directly, bypassing the native linear's GTP gather.
+            if self.expert_gtp_weight_remat_size != 1:
                 raise ValueError(
-                    "MOK does not support GTP weight rematerialization; the megakernel "
-                    "bypasses native expert weight-gather hooks"
+                    "MOK routed experts do not support expert GTP weight rematerialization"
+                )
+            if fuse_shared and self.gtp_weight_remat_size != 1:
+                raise ValueError(
+                    "MOK fused shared experts do not support dense GTP weight rematerialization. "
+                    "Set shared_expert_mode='native' to run the shared expert with dense GTP."
                 )
             if self.expert_tensor_parallel_size != 1:
                 raise ValueError("MOK currently requires expert TP=1")

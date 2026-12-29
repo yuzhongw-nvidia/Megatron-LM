@@ -665,7 +665,7 @@ static input token counts alone do not establish that lifecycle.
 The current backend requires grouped experts and fused gradient accumulation. It does not support
 linear biases, applying router probabilities to expert inputs, MCore EP 1F1B overlap or delayed
 wgrad, native shared-expert overlap, fused shared-expert-only
-recompute, GTP weight rematerialization, shortcut MoE, inference-optimized layers,
+recompute, expert GTP weight rematerialization, dense GTP on fused shared experts, shortcut MoE, inference-optimized layers,
 partial MoE CUDA Graph replay, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.

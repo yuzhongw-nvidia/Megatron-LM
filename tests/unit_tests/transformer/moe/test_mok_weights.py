@@ -74,6 +74,11 @@ def test_mxfp8_shared_expert_config_expresses_bf16_module(monkeypatch, recwarn):
             "variable_seq_lengths": True,
         },
         {"moe_shared_expert_gate": True},
+        {
+            "gtp_weight_remat_size": 2,
+            "moe_megakernel_backend_config": {"shared_expert_mode": "native"},
+        },
+        {"gtp_weight_remat_size": 2, "moe_latent_size": 64},
         {"moe_router_dtype": None},
         {"moe_router_dtype": "fp32"},
         {"moe_shared_expert_gate": True, "activation_func": situlu},
@@ -188,8 +193,15 @@ def test_shared_execution_is_independent_of_activation_and_preserves_native_prec
         ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
         ({"glu_linear_offset": 1.0}, "glu_linear_offset"),
         ({"activation_func_tanh_clamp_scale": 1.0}, "activation_func_tanh_clamp_scale"),
-        ({"gtp_weight_remat_size": 2}, "GTP"),
-        ({"expert_gtp_weight_remat_size": 2}, "GTP"),
+        ({"gtp_weight_remat_size": 2}, "fused shared experts do not support dense GTP"),
+        ({"expert_gtp_weight_remat_size": 2}, "routed experts do not support expert GTP"),
+        (
+            {
+                "expert_gtp_weight_remat_size": 2,
+                "moe_megakernel_backend_config": {"shared_expert_mode": "native"},
+            },
+            "routed experts do not support expert GTP",
+        ),
         (
             {
                 "transformer_impl": "inference_optimized",
