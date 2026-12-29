@@ -5,6 +5,10 @@ attention (DSA). The full decoder has 69 KDA and 24 DSA blocks, plus one DSA/MoE
 MTP depth. The 9-block decoder has seven KDA and two DSA blocks, plus MTP.
 The entry point for both is `pretrain_hybrid.py`.
 
+The GTP64 9-block proxy below uses the packed DSA stack and the single-launch
+96-head cuDNN frontend kernel. Earlier PP4, full-model GTP and standard proxy
+measurements predate this frontend update.
+
 ## Full-model PP4 throughput on GB300
 
 | Packed THD length | GPUs | TP/PP/EP/CP | GBS | Tokens per CP rank | Median step | Median TFLOP/s/GPU |
@@ -18,6 +22,40 @@ MBS1, EP64 and ETP1 and process 16,777,216 tokens per optimizer step. The
 256K PP4 configuration has no throughput measurement.
 
 ## 9-block proxy on GB300
+
+### Packed DSA with GTP64
+
+Use the [64K GTP64 proxy](../kimi_k3p1_proxy_9layer/gb300/mxfp8_THD64K_64GPU_GTP64EP64CP8_muon.yaml)
+with the [Kimi-K3.1 image](#image). Set `RECIPE` to that YAML file and follow
+the [launcher instructions](../kimi_k3/README.md#prepare-the-launch) on 16
+four-GPU nodes in a single NVLink domain. The proxy uses `NullTokenizer`
+and one 65,536-token mock document per sequence.
+
+| GPUs | TP/PP/EP | GTP/EGTP | Effective CP | MBS/GBS | Median step | Median TFLOP/s/GPU | Aggregate TFLOP/s/GPU |
+|---:|---|---|---:|---|---:|---:|---:|
+| 64 | 1/1/64 | 64/1 | 8 | 1/256 | 26.5342 s | 836.3 | 829.7 |
+
+The 21 timed steps (6–26) include all slow steps. Aggregate throughput divides
+total model FLOPs by their total elapsed time. The benchmark used the same
+frontend and DSA sources as the Dockerfile, loaded over the earlier image.
+Steps 27–30 are reserved for Nsight Systems on ranks 0, 2, 5 and 7. To
+collect traces, wrap each profiled worker with `nsys profile` using
+`--capture-range=cudaProfilerApi --capture-range-end=stop` and unique
+per-rank output paths.
+
+- Eight sequence shards at configured CP1 give effective CP8. Dense weights
+  use GTP64. MoK handles routed experts, with native shared experts and EGTP1.
+- The [optimized stack](../../../megatron/core/transformer/experimental_attention_variant/optimized_dsa/README.md)
+  uses four-token KPool groups and interleaved indexer RoPE. These choices
+  affect token selection. Keep them fixed when comparing performance.
+- Keep `MCORE_KPOOL_VERIFY=1` for the benchmark. It checks the selector at
+  startup, enables the TF32 scoring policy inside the selector and logs
+  dispatch. `MCORE_DSA_NVTX=1` marks eager DSA forward and backward ranges.
+  The CUDA selector requires NVCC, Ninja and a writable extension cache.
+- This is a throughput benchmark. The runs used non-deterministic training
+  and do not establish loss or gradient parity.
+
+### Standard proxy
 
 The [64K decoder proxy](../kimi_k3p1_proxy_9layer/gb300/mxfp8_THD64K_64GPU_TP1PP1EP64CP8_muon.yaml)
 uses 64 GPUs, TP1/PP1/EP64/CP8, MBS1/GBS256 and packed 32K–64K mock
@@ -34,10 +72,10 @@ steps 4–20.
 The recipes use `kda_backend: cudnn` with chunkwise, contiguous CP and
 `dsa_kernel_backend: cudnn` with latent `all_gather`. TP1 keeps all 96 query
 heads on one rank. DSA uses 32 indexer heads of dimension 128, top-k 2048,
-per-token selection, zero indexer loss and no Hadamard rotation. The YAML
+selection at every DSA layer, zero indexer loss and no Hadamard rotation. The YAML
 passes `--no-dsa-indexer-rotate-activation` explicitly. The hybrid pattern
-uses `D` for DSA and `/DE` for its MTP depth. The GTP recipes use HybridEP, MXFP8 and Muon. The PP4 and 9-block recipes
-use the K3 MoK settings. [K3 runtime and launch guide](../kimi_k3/README.md)
+uses `D` for DSA and `/DE` for its MTP depth. The full-model GTP recipes use HybridEP, MXFP8 and Muon.
+The PP4 and 9-block recipes use MoK. [K3 runtime and launch guide](../kimi_k3/README.md)
 
 ## DSA kernel backends and head counts
 
@@ -49,7 +87,7 @@ size:
 
 | TP | Heads per rank | `cudnn` | `tilelang` |
 |---:|---:|---|---|
-| 1 | 96 | Yes, with the frontend 1.33.0 in the [image](#image) | Yes |
+| 1 | 96 | Yes, one forward kernel with the [image](#image) | Yes |
 | 2 | 48 | No | Yes (kernel tests only) |
 | 3 | 32 | Yes, padded to 64 heads (not run for this model) | No |
 | 4 | 24 | No | No |
@@ -80,10 +118,15 @@ docker build --platform=linux/arm64 \
     -f examples/moe_recipes/kimi_k3p1/Dockerfile -t megatron-kimi-k3p1:blackwell .
 ```
 
-The shared parent pins cuDNN frontend 1.33.0, CUTLASS DSL 4.8.1 and the
-FA4/Quack compatibility patches. The cuDNN frontend implements the 96-head
-sparse forward used by the TP1 recipes. The derived Dockerfile builds
-FlashMLA at `b7643bd54521f563b839b98289b5cd048c062ba2` for the head counts
+The shared parent supplies CUTLASS DSL 4.8.1 and the FA4/Quack compatibility
+patches. The Kimi-K3.1 image replaces the parent frontend with the ARM64
+cuDNN frontend 1.35.1 wheel, including its KDA implementation. The build
+replaces only the wheel's DSA package with the complete source subtree at
+[`498ccda1`](https://github.com/NVIDIA/cudnn-frontend/commit/498ccda1e5915066ce497852695f15606a9abc05)
+from [PR #3692](https://github.com/NVIDIA/cudnn-frontend/pull/3692).
+This enables a single H96 forward launch and includes the D576 backward
+index synchronization fix. A stock 1.35.1 wheel alone does not reproduce
+this build. The derived Dockerfile also builds FlashMLA at `b7643bd54521f563b839b98289b5cd048c062ba2` for the head counts
 that dispatch to FlashMLA. [Container versions and benchmark image](../kimi_k3/README.md#build-the-container)
 
 ## Full-model GTP on 256 GB300 GPUs
