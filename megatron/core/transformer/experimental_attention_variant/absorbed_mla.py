@@ -212,8 +212,11 @@ class AbsorbedMLASelfAttention(Attention):
         self.cache_mla_latents = self.config.cache_mla_latents
         assert not self.cache_mla_latents, "cache_mla_latents is not supported for AbsorbedMLA"
 
-        # NoPE has no positional slice to embed or rotate.
-        self.use_rope = self.config.qk_pos_emb_head_dim > 0
+        # A NoPE layer can still have a projected Q/K suffix (Kimi-K3.1).
+        # Keep the projection widths and attention scale independent of rotation.
+        self.use_rope = self.config.qk_pos_emb_head_dim > 0 and not (
+            self.config.no_rope_freq and self.config.no_rope_freq[self.layer_number - 1]
+        )
         if not self.use_rope:
             self.rotary_pos_emb = None
         elif self.config.rope_type == "rope":
@@ -565,7 +568,6 @@ class AbsorbedMLASelfAttention(Attention):
                     rotary_seq_len, packed_seq=thd_packed_seq
                 )
         else:
-            # NoPE: no rotary embedding; q_absorbed/kv_compressed carry no pos slice.
             rotary_pos_emb = None
 
         if thd_packed_seq:
@@ -739,7 +741,16 @@ class AbsorbedMLASelfAttention(Attention):
             kv_compressed = torch.unsqueeze(kv_compressed, -2)
 
             if not self.use_rope:
-                q_absorbed = torch.einsum("...nd,ndk->...nk", q, k_up_weight)
+                # Absorb only the content channels. NoPE bypasses rotation but
+                # still scores the shared key suffix when the projection has one.
+                q_content = q[..., : self.config.qk_head_dim]
+                q_absorbed = torch.einsum("...nd,ndk->...nk", q_content, k_up_weight)
+                if self.config.qk_pos_emb_head_dim:
+                    q_suffix = q[..., self.config.qk_head_dim :]
+                    return (
+                        torch.cat([q_absorbed, q_suffix], dim=-1),
+                        torch.cat([kv_compressed, k_pos_emb.unsqueeze(-2)], dim=-1),
+                    )
                 q_absorbed = q_absorbed.contiguous()
                 assert q_absorbed.size(-1) == self.config.kv_lora_rank
                 assert q_absorbed.is_contiguous()

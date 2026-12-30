@@ -30,7 +30,9 @@ ARGS:
   trust_remote_code: false
   vocab_size: 163840
   make_vocab_size_divisible_by: 1280
-  spec: [megatron.core.models.hybrid.hybrid_layer_specs, hybrid_stack_spec]
+  spec:
+    - megatron.core.transformer.experimental_attention_variant.optimized_dsa.layer_specs
+    - optimized_dsa_stack_spec
   enable_experimental: true
   num_layers: 18
   hybrid_layer_pattern: K-KEKEDEKEKEKEDEKE/DE
@@ -55,7 +57,7 @@ ARGS:
   qk_pos_emb_head_dim: 64
   v_head_dim: 128
   qk_layernorm: true
-  attention_latent_norm_epsilon: 1.0e-06
+  attention_latent_norm_epsilon: 1.0e-05
   attention_output_gate: true
   gated_attention_proj_granularity: elementwise
   mla_down_proj_fusion: false
@@ -64,9 +66,12 @@ ARGS:
   dsa_indexer_n_heads: 32
   dsa_indexer_head_dim: 128
   dsa_indexer_topk: 2048
+  dsa_indexer_kpool: 1
+  dsa_indexer_rope_interleaved: false
   dsa_indexer_topk_freq: 1
   dsa_indexer_skip_topk_offset: 1
-  dsa_indexer_k_norm_epsilon: 1.0e-06
+  dsa_indexer_k_norm_epsilon: 1.0e-05
+  dsa_indexer_k_norm_fp32: true
   dsa_indexer_loss_coeff: 0.0
   no_dsa_indexer_rotate_activation: true
   dsa_kernel_backend: cudnn

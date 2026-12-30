@@ -5,9 +5,15 @@ attention (DSA). The full decoder has 69 KDA and 24 DSA blocks, plus one DSA/MoE
 MTP depth. The 9-block decoder has seven KDA and two DSA blocks, plus MTP.
 The entry point for both is `pretrain_hybrid.py`.
 
-The GTP64 9-block proxy below uses the packed DSA stack and the single-launch
-96-head cuDNN frontend kernel. Earlier PP4, full-model GTP and standard proxy
-measurements predate this frontend update.
+All full and proxy recipes use the [optimized DSA stack](../../../megatron/core/transformer/experimental_attention_variant/optimized_dsa/README.md)
+with per-token selection and NoPE. Use the matching MCore revision so that
+both the absorbed MLA and the indexer honor `no_rope_freq`.
+
+**Historical results.** All measurements below predate the NoPE and
+normalization corrections. The GTP64 proxy result also used four-token
+KPool groups and interleaved indexer RoPE. The other measurements used
+the default stack and an earlier cuDNN frontend. Rebenchmark the current
+recipes before comparing throughput.
 
 ## Full-model PP4 throughput on GB300
 
@@ -45,13 +51,9 @@ per-rank output paths.
 
 - Eight sequence shards at configured CP1 give effective CP8. Dense weights
   use GTP64. MoK handles routed experts, with native shared experts and EGTP1.
-- The [optimized stack](../../../megatron/core/transformer/experimental_attention_variant/optimized_dsa/README.md)
-  uses four-token KPool groups and interleaved indexer RoPE. These choices
-  affect token selection. Keep them fixed when comparing performance.
-- Keep `MCORE_KPOOL_VERIFY=1` for the benchmark. It checks the selector at
-  startup, enables the TF32 scoring policy inside the selector and logs
-  dispatch. `MCORE_DSA_NVTX=1` marks eager DSA forward and backward ranges.
-  The CUDA selector requires NVCC, Ninja and a writable extension cache.
+- `MCORE_DSA_NVTX=1` marks eager DSA forward and backward ranges. The current
+  recipe uses individual tokens, so the KPool selector and its verification
+  hook are inactive.
 - This is a throughput benchmark. The runs used non-deterministic training
   and do not establish loss or gradient parity.
 
@@ -68,6 +70,14 @@ steps 4–20.
 | Nsight Systems | 19.9400 s | 734.6 |
 
 ## Attention and data settings
+
+The [Kimi-K3.1-Pro decoder](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/c51ef0766d2cef8b78c972f97710245f9866c939/config.json)
+uses a 128-dimensional indexer with zero rotary dimensions. In the main
+attention, `no_rope_freq: 1` leaves the 64 projected suffix channels
+unrotated. Keep `qk_pos_emb_head_dim: 64` to preserve the projection shapes
+and attention scale. The absorbed query and key each have 576 channels.
+Latent Q/KV normalization and indexer key LayerNorm use epsilon `1e-5`.
+The indexer normalizes keys in FP32 before casting back to the input dtype.
 
 The recipes use `kda_backend: cudnn` with chunkwise, contiguous CP and
 `dsa_kernel_backend: cudnn` with latent `all_gather`. TP1 keeps all 96 query

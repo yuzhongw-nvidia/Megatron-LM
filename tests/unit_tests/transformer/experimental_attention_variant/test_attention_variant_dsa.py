@@ -125,6 +125,39 @@ class TestDSAIndexShareHelpers:
         with pytest.raises(RuntimeError, match="pipeline split is invalid"):
             _validate_dsa_index_share_pipeline_split(config, [1, 2, 3, 4])
 
+    @pytest.mark.parametrize("is_mtp_layer", [False, True])
+    @pytest.mark.parametrize("layer_number, expected_width", [(1, 64), (2, 0)])
+    def test_indexer_respects_layer_no_rope(
+        self, monkeypatch, is_mtp_layer, layer_number, expected_width
+    ):
+        def build_indexer(spec, config, pg_collection):
+            return SimpleNamespace(config=config)
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.experimental_attention_variant.dsa.build_module",
+            build_indexer,
+        )
+        config = SimpleNamespace(
+            num_layers=2,
+            no_rope_freq=[0, 1],
+            qk_pos_emb_head_dim=64,
+            dsa_indexer_topk=8,
+            dsa_indexer_topk_freq=1,
+            dsa_indexer_skip_topk_offset=1,
+        )
+        attention = DSAttention(
+            config=config,
+            submodules=DSAttentionSubmodules(indexer=object()),
+            layer_number=layer_number,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+            softmax_scale=1.0,
+            pg_collection=SimpleNamespace(),
+            is_mtp_layer=is_mtp_layer,
+        )
+        assert attention.indexer.config.qk_pos_emb_head_dim == expected_width
+        assert attention.config.qk_pos_emb_head_dim == config.qk_pos_emb_head_dim == 64
+
     def test_skip_layer_does_not_build_indexer(self, monkeypatch):
         def fail_build_module(*_args, **_kwargs):
             raise AssertionError("skip layers must not build indexer modules")

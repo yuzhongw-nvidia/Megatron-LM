@@ -2643,8 +2643,15 @@ class DSAttention(MegatronModule):
 
         self.indexer = None
         if not self.skip_topk:
+            # Only the indexer interprets this width as a rotary prefix. Preserve
+            # the full MLA projection width on the shared config. Use the local
+            # MTP depth here, before the index-sharing offset in self.layer_number.
+            indexer_config = self.config
+            if self.config.no_rope_freq and self.config.no_rope_freq[layer_number - 1]:
+                indexer_config = copy.copy(self.config)
+                indexer_config.qk_pos_emb_head_dim = 0
             self.indexer = build_module(
-                submodules.indexer, config=self.config, pg_collection=self.pg_collection
+                submodules.indexer, config=indexer_config, pg_collection=self.pg_collection
             )
 
         if softmax_scale is None:

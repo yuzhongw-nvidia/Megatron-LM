@@ -319,6 +319,7 @@ def _run_functionality(
     apply_rope_fusion: bool = False,
     rope_type: str = "yarn",
     check_hidden_grad: bool = False,
+    skip_rope: bool = False,
 ):
     """Test that AbsorbedMLASelfAttention is equivalent to standard MLA."""
     tp_size, cp_size, sp = tp_cp_sp
@@ -338,6 +339,8 @@ def _run_functionality(
         rope_type=rope_type,
         qk_layernorm=qk_layernorm,
     )
+    if skip_rope:
+        config.no_rope_freq = [1]
     absorbed_submodules = get_absorbed_mla_submodules(
         down_proj_use_column_parallel=down_proj_use_column_parallel,
         qk_layernorm=qk_layernorm,
@@ -552,6 +555,21 @@ def test_standard_rope_fusion_functionality(qkv_format):
         apply_rope_fusion=True,
         rope_type="rope",
         check_hidden_grad=True,
+    )
+
+
+@pytest.mark.parametrize("qkv_format", ["sbhd", "thd"])
+def test_no_rope_preserves_projected_suffix(qkv_format):
+    """Check both the score contribution and gradients of the unrotated suffix."""
+    _run_functionality(
+        [1, 1, False],
+        qkv_format,
+        down_proj_use_column_parallel=False,
+        recompute_mla_up_proj=True,
+        combined_kv_up_projection=True,
+        rope_type="rope",
+        check_hidden_grad=True,
+        skip_rope=True,
     )
 
 

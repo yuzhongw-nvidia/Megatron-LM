@@ -25,6 +25,8 @@ ring at 256K. K3.1 uses 96-head cuDNN DSA with a latent all-gather.
 | Kimi-K3 | [256K](kimi_k3/gb300/mxfp8_THD256K_256GPU_TP1PP4EP64CP32_muon.yaml) | PP4, CP32 | 64 | 860.5 | 94.5596 s |
 | Kimi-K3.1 | [64K](kimi_k3p1/gb300/mxfp8_THD64K_256GPU_TP1PP4EP64CP16_muon.yaml) | PP4, CP16 | 256 | 638.0 | 69.4620 s |
 
+The Kimi-K3.1 result predates the [NoPE and normalization corrections](kimi_k3p1/README.md#attention-and-data-settings).
+
 Throughput and step time are separate medians over optimizer steps 6–20 for
 GTP and 6–50 for PP4. The 1M GTP measurement includes benchmark launcher
 optimizations. [1M measurement details](kimi_k3/README.md#full-model-throughput-on-gb300)
